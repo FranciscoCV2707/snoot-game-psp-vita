@@ -37,6 +37,12 @@ void font_draw(int layer, int x, int y, const char *utf8, int r, int g, int b);
 /* Ancho en pixeles de la primera linea */
 int font_width(const char *utf8);
 
+#if defined(VN_FONT_VARIANTS)
+/* Etiquetas de una linea con una variante rasterizada del atlas; no cambia el cuerpo del dialogo. */
+void font_draw_variant(int layer, int x, int y, const char *utf8, int variant, int r, int g, int b);
+int font_width_variant(const char *utf8, int variant);
+#endif
+
 void text_start(TextRun *t, const char *utf8);
 void text_set_default_cps(int cps);
 void text_update(TextRun *t);                  /* un cuadro de revelado */

@@ -16,7 +16,7 @@
 #include "app.h"
 #include "game.h"
 #include "game_config.h"
-#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
+#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
 #include "psp_menu.h"
 #endif
 #ifdef VN_NATIVE_AUDIO
@@ -34,6 +34,77 @@
 #include "video.h"
 #include "vm.h"
 
+/* Los puertos HD (PS3/PS4) y el PC compilado con su perfil de medida (--profile ps3/ps4, que sube SCREEN_W a 1280
+ * o mas) usan los caminos nuevos del motor; los puertos terminados (PS1/PSP/Vita/PS2) y el PC sin perfil compilan
+ * exactamente el codigo de main. Los builds de PS3/PS4 ya lo fijan por hardware (__PSL1GHT__/__ORBIS__); el resto
+ * decide por la vista que fija el perfil por -DSCREEN_W. */
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || (defined(SCREEN_W) && SCREEN_W >= 1280)
+#define VN_HD_PORT 1
+#else
+#define VN_HD_PORT 0
+#endif
+
+/* Puerta HD de los menús del original (games/snoot/hd/hd_menu.c): idéntica a SNOOT_HD_MENUS
+ * de games/snoot/hd/hd_menu.h (menú nativo 16:9 a resolución HD). Todo lo que cubre solo
+ * compila en PS3/PS4/PS5 y en el PC con su perfil de medida; los puertos terminados
+ * preprocesan idéntico (tools/profile/compare_shared_preproc.py). */
+#ifndef SNOOT_HD_MENUS
+#if defined(VN_VITA_NATIVE_MENU) && defined(SCREEN_W) && SCREEN_W >= 1280
+#define SNOOT_HD_MENUS 1
+#else
+#define SNOOT_HD_MENUS 0
+#endif
+#endif
+#if SNOOT_HD_MENUS
+void hd_draw_slots(const char *title, int cursor, int n, const char *const *num, const char *const *line1,
+                   const char *const *line2, const char *footer, int page, int pages);
+void hd_draw_skip(int frame);
+void hd_skip_release(void);
+void hd_menu_release(void);
+const char *hd_nav_label(int id);
+void hd_draw_nav(const char *const *items, int n, int cur, int focus);
+void hd_nav_rects(int n, int *x, int *top, int *pitch);
+void hd_draw_confirm(const char *message, int cursor);
+int hd_confirm_ready(void);
+void hd_confirm_release(void);
+void hd_gallery_release(void);
+int hd_extras_ready(void);
+int hd_extras_draw(const char *const *items, int n, int cursor, int epilogue);
+void hd_extras_rects(int *x, int *y, int *w, int *max_h, int *spacing, int *btn_w, int *btn_h);
+int hd_extras_first_row(int n, int cursor, int rows_visible);
+int snoot_psp_menu_draw_title(const char *const *items, int count, int cursor, int epilogue);
+int hd_notice_kind(unsigned endings, unsigned bonus, unsigned *seen_endings, unsigned *seen_bonus);
+void hd_draw_notice(int kind);
+void hd_draw_help(void);
+int hd_draw_hub(const char *const *items, int n, int cursor, int epilogue);
+void hd_notice_clear(void);
+/* Espejo de games/snoot/hd/hd_menu.h (sin incluirlo: main.c no puede sumar includes de
+ * juego sin arriesgar los builds que no lo tienen en su ruta). Mantener el orden. */
+enum { HD_NAV_SAVE, HD_NAV_LOAD, HD_NAV_OPTIONS, HD_NAV_CHAPTER, HD_NAV_BACK, HD_NAV_TITLE, HD_NAV_HELP, HD_NAV_COUNT };
+/* Foco de la columna de navegación (-1 = foco en el contenido). */
+static int nav_focus = -1;
+#endif
+#if VN_HD_PORT
+/* Estilo del menú Epílogo para games/snoot/hd (T-1102): unlocked con el final
+ * de oro (e4of4, bit 3 de endings_mask, como seen_image("big ending")); style
+ * es la preferencia persistida (0 = Original). Definida tras las variables. */
+void hd_menu_style(int *unlocked, int *style);
+/* Miniaturas HD (T-1017): captura en video.c, fichero por ranura en save.c, caché en hd_menu.c. */
+int video_thumb_grab(int tw, int th);
+const uint8_t *video_thumb_pixels(int *w, int *h);
+void video_thumb_drop(void);
+void hd_thumb_size(int *w, int *h);
+void hd_thumbs_drop(void);
+SaveResult save_thumb_write(int slot, const uint8_t *px, int w, int h);
+#endif
+
+/* psn00bsdk (PS1) no trae FILE/stdout: su printf escribe directo en el TTY del BIOS, sin buffer que vaciar. */
+#ifdef PSN00BSDK
+#define VN_FLUSH_STDOUT() ((void)0)
+#else
+#define VN_FLUSH_STDOUT() fflush(stdout)
+#endif
+
 /* BOX_Y viene de engine/platform/video.h con el perfil de la consola (D29). */
 #define MAX_SPEAKERS   48
 #define MAX_POSITIONS  48
@@ -47,6 +118,17 @@
 #define MAX_EXTRAS     10
 #define MAX_ENDINGS    8
 #define SLOTS          3
+#if VN_HD_PORT
+/* Guardado HD (T-993) como el original: 6 ranuras por página en 3 páginas. Las 3 primeras conservan
+ * su sitio de siempre para que las partidas de PS3 sigan cargando; las 15 nuevas van tras el lienzo. */
+#define HD_PAGE_SLOTS      6
+#define HD_SLOT_PAGES      3
+#define HD_TOTAL_SLOTS     18
+#define HD_EXTRA_SLOTS     15
+#define OFS_HD_SLOTS       (OFS_CANVAS + 1152)
+#define SAVE_DATA_BYTES_HD (SAVE_DATA_BYTES + HD_EXTRA_SLOTS * SLOT_BYTES)
+#define OFS_HD_NOTICE      (OFS_HD_SLOTS + HD_EXTRA_SLOTS * SLOT_BYTES)
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 #define VITA_SLOTS_X     (SCREEN_W * 24 / 320)
 #define VITA_SLOTS_TOP  (SCREEN_H * 62 / 240)
@@ -76,6 +158,10 @@ typedef enum {
 	ST_EXTRAS,
 	ST_CONFIRM,
 	ST_NOTICE,
+#if SNOOT_HD_MENUS
+	ST_HELP, /* ayuda del mando (gamepad_help): solo existe en los menus HD */
+	ST_HUB, /* hub Extras del título (screens.rpy extras): solo existe en HD */
+#endif
 	ST_SPECIAL /* pantalla especial numero n de game_specials: ST_SPECIAL + n (siempre al final) */
 } State;
 
@@ -125,8 +211,26 @@ static uint8_t dev_var[MAX_DEV], dev_value[MAX_DEV];
 static char dev_name[MAX_DEV][32];
 #ifdef VN_VITA_NATIVE_MENU
 static State dev_back = ST_TITLE;
+#if SNOOT_HD_MENUS
+static State gallery_back = ST_TITLE; /* la galería vuelve al hub si vino de él (T-1105) */
+#endif
 static int pref_skip_unseen, pref_skip_after_choices = 1, pref_transitions = 2;
 static int pref_chapter_select = 1;
+#endif
+#if VN_HD_PORT
+/* Estilo del menú Epílogo (T-1102): 0 = Original, persiste en OFS_VITA_PREFS+5. */
+static int pref_epilogue_menu;
+
+/* Sirve el estilo a games/snoot/hd (hd_menu.h): unlocked con el final de oro
+ * (e4of4, bit 3 de endings_mask, como seen_image("big ending")); style es la
+ * preferencia persistida. */
+void hd_menu_style(int *unlocked, int *style)
+{
+	if (unlocked)
+		*unlocked = (endings_mask & (1u << 3)) != 0;
+	if (style)
+		*style = pref_epilogue_menu;
+}
 #endif
 
 /* Modo saltar (R1): pasa lo ya leido sin cargar nada del CD; se detiene en texto nuevo, finales y cambios de capitulo */
@@ -170,7 +274,7 @@ static int vn_etapa(int n)
 {
 	if (video_frames() >= 11500) {
 		printf("etapa: cuadro=%d n=%d\n", video_frames(), n);
-		fflush(stdout);
+		VN_FLUSH_STDOUT();
 	}
 	return 0;
 }
@@ -184,14 +288,20 @@ static void fatal(const char *msg)
 	int i;
 
 	printf("ERROR: %s\n", msg);
-	fflush(stdout); /* se queda en video_wait_vblank para siempre: sin esto el mensaje muere en el buffer y un
+	VN_FLUSH_STDOUT(); /* se queda en video_wait_vblank para siempre: sin esto el mensaje muere en el buffer y un
 	                 * disco mal armado (falta un capitulo) parece un cuelgue del motor sin causa */
 	for (i = 0; i < 2; i++) { /* sin fuente: un bloque rojo indica el error */
 		video_rect(LAYER_TEXT, 140, 100, 40, 40, 220, 0, 0, 0);
 		video_flip();
 	}
+#if defined(__PROSPERO__)
+	extern void SDL_Delay(uint32_t ms);
+	SDL_Delay(3000);
+	exit(1);
+#else
 	for (;;)
 		video_wait_vblank();
+#endif
 }
 
 static uint16_t rd16(const uint8_t *p)
@@ -716,6 +826,18 @@ static int covers_view(const Image *img, const VmSprite *s)
 	       img->h >= VIEW_H && img->full_w == img->w && img->full_h == img->h;
 }
 
+#if VN_HD_PORT
+/* En el camino HD la carga de la escena dice si quedo entera: sin huecos para las dos escenas la transicion se
+ * degrada a corte (vease run_vm). */
+static int scene_sync(void)
+{
+	const VmSprite *order[VM_MAX_SPRITES];
+	uint16_t extra[SCENE_MAX_EVENTS];
+	int rank, i, n, count, first = 0, covered = 0, ready = 1;
+
+	if (!scene_dirty || skip_mode)
+		return 1; /* al saltar no se lee el CD: la escena se carga una vez al detenerse */
+#else
 static void scene_sync(void)
 {
 	const VmSprite *order[VM_MAX_SPRITES];
@@ -724,6 +846,7 @@ static void scene_sync(void)
 
 	if (!scene_dirty || skip_mode)
 		return; /* al saltar no se lee el CD: la escena se carga una vez al detenerse */
+#endif
 	scene_dirty = 0;
 	res_new_scene();
 	count = scene_sorted(&vm, order);
@@ -735,18 +858,30 @@ static void scene_sync(void)
 		res_touch(order[rank]->image);
 	for (rank = count - 1; rank >= 0 && !covered; rank--) {
 		const Image *img = res_get(order[rank]->image);
+#if VN_HD_PORT
+		if (!img)
+			ready = 0;
+#endif
 
 		first = rank;
 		covered = img && covers_view(img, order[rank]);
 	}
+#if VN_HD_PORT
+	if (vm.bg && !covered && !res_get(vm.bg))
+		ready = 0;
+#else
 	if (vm.bg && !covered)
 		res_get(vm.bg);
+#endif
 	/* las imagenes que las animaciones muestran despues se cargan si sobra VRAM, para no leer el CD a mitad */
 	for (rank = count - 1; rank >= first; rank--) {
 		n = scene_event_images(&vm, order[rank], extra, SCENE_MAX_EVENTS);
 		for (i = 0; i < n; i++)
 			res_preload(extra[i]);
 	}
+#if VN_HD_PORT
+	return ready;
+#endif
 }
 
 /* Imagen para dibujar: al saltar solo lo que ya esta en VRAM */
@@ -845,7 +980,9 @@ static void end_transition(void)
 {
 	if (snap_x >= 0) {
 		res_release_snapshot();
+#ifndef PSN00BSDK
 		video_release_snapshot(); /* con el snapshot por re-emision hay que descongelar la copia del cuadro */
+#endif
 		snap_x = -1;
 	}
 	scene_dx = scene_dy = 0;
@@ -1060,7 +1197,7 @@ static void draw_scene(void)
 				y += h * (256 - comp) / 512;
 				left = SCREEN_W / 2 + ((x - cam_x - SCREEN_W / 2) * scale) / 256;
 				top = VIEW_Y + VIEW_H / 2 + ((y - cam_y - (VIEW_Y + VIEW_H / 2)) * scale) / 256;
-				#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
+				#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
 				img_draw_ex_alpha_rot(img, layer, left + scene_dx, top + scene_dy, lk.flip,
 				                     (lk.zoom * cam_z / 256) * scale * comp / (256 * 256), lk.r, lk.g, lk.b,
 				                     lk.angle, lk.alpha);
@@ -1070,7 +1207,7 @@ static void draw_scene(void)
 				                lk.angle);
 				#endif
 			} else {
-				#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
+				#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
 				img_draw_ex_alpha_rot(img, layer, cam_sx(x) + scene_dx, cam_sy(y) + scene_dy, lk.flip,
 				                     lk.zoom * cam_z / 256, lk.r, lk.g, lk.b, lk.angle, lk.alpha);
 				#else
@@ -1195,7 +1332,7 @@ static void draw_menu(void)
 		draw_imgmenu();
 		return;
 	}
-	#ifdef VN_VITA_NATIVE_MENU
+	#if defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
 	{
 		const char *choices[VM_MENU_MAX];
 		int i;
@@ -1264,6 +1401,26 @@ static void run_vm(void)
 	{
 		int changed = scene_dirty && !skip_mode;
 
+#if VN_HD_PORT
+		/* Los backends HD re-emiten texturas: hay que fijar la copia de la escena anterior antes de cargar la
+		 * nueva, o la carga desaloja las texturas que la copia necesita. */
+		int t0 = video_vblank_count(), cd0 = cd_sync_vblanks + cd_wait_vblanks;
+
+		if (ev == VM_EV_TRANSITION) {
+			snap_box = box_level >= BOX_FADE;
+			begin_transition();
+		}
+		if (!scene_sync() && state == ST_TRANS && snap_x >= 0) {
+			/* Sin espacio para las dos escenas: soltar la vieja y cargar la nueva como corte. */
+			end_transition();
+			scene_dirty = 1;
+			scene_sync();
+		}
+		VN_ETAPA(128); /* scene_sync devolvio: aqui dentro estan los res_get y las subidas de textura */
+		decode_vblanks += video_vblank_count() - t0 - (cd_sync_vblanks + cd_wait_vblanks - cd0);
+		if (ev == VM_EV_TRANSITION && !win_on)
+			box_level = 0; /* la caja que se oculta ya va en la copia y se desvanece con ella */
+#else
 		/* lo nuevo se carga antes de reservar la copia de la transicion (que sale del framebuffer, no de las
 		 * texturas): asi la reserva sabe que espacio queda de verdad */
 		int t0 = video_vblank_count(), cd0 = cd_sync_vblanks + cd_wait_vblanks;
@@ -1277,6 +1434,7 @@ static void run_vm(void)
 			if (!win_on)
 				box_level = 0; /* la caja que se oculta ya va en la copia y se desvanece con ella */
 		}
+#endif
 		VN_ETAPA(256); /* transicion preparada */
 		/* si ya hubo que leer el disco, se aprovecha la pausa para traer las imagenes de las escenas que siguen */
 		if (changed && audio_cd_paused()) {
@@ -1430,10 +1588,20 @@ typedef char SaveLayoutFits[(OFS_CANVAS + 1152 <= SAVE_DATA_BYTES) ? 1 : -1];
 #ifdef VN_VITA_NATIVE_MENU
 typedef char VitaPrefsFit[(OFS_CANVAS + 1152 <= OFS_VITA_PREFS) ? 1 : -1];
 #endif
-
+#if VN_HD_PORT
+typedef char HdSaveLayoutFits[(OFS_HD_SLOTS + HD_EXTRA_SLOTS * SLOT_BYTES <= SAVE_DATA_BYTES_HD) ? 1 : -1];
+typedef char HdNoticeFits[(OFS_HD_NOTICE + 12 <= SAVE_DATA_BYTES_HD) ? 1 : -1];
+static uint8_t save_buf[SAVE_DATA_BYTES_HD] __attribute__((aligned(4)));
+static uint32_t hd_seen_endings, hd_seen_bonus;
+static int hd_seen_init, hd_seen_needs_save;
+#else
 static uint8_t save_buf[SAVE_DATA_BYTES] __attribute__((aligned(4)));
+#endif
 static int card_state = SAVE_NO_FILE;
 static uint32_t save_number;
+#if SNOOT_HD_MENUS
+static void notice(const char *text, State next);
+#endif
 
 static void wr16(uint8_t *p, int v)
 {
@@ -1447,8 +1615,54 @@ static void wr32(uint8_t *p, uint32_t v)
 	wr16(p + 2, (int)(v >> 16));
 }
 
+#if VN_HD_PORT
+static void hd_notice_state_from_buf(void)
+{
+	const uint8_t *p = save_buf + OFS_HD_NOTICE;
+
+	if (!memcmp(p, "HDN1", 4)) {
+		hd_seen_endings = rd32(p + 4);
+		hd_seen_bonus = rd32(p + 8);
+		hd_seen_needs_save = 0;
+	} else {
+		/* En partidas antiguas, usar el progreso actual como base evita avisos falsos de migracion. */
+		hd_seen_endings = endings_mask;
+		hd_seen_bonus = bonus_mask;
+		hd_seen_needs_save = 1;
+	}
+	hd_seen_init = 1;
+}
+
+static void hd_notice_state_to_buf(void)
+{
+	uint8_t *p = save_buf + OFS_HD_NOTICE;
+
+	if (!hd_seen_init) {
+		hd_seen_endings = endings_mask;
+		hd_seen_bonus = bonus_mask;
+		hd_seen_init = 1;
+	}
+	memcpy(p, "HDN1", 4);
+	wr32(p + 4, hd_seen_endings);
+	wr32(p + 8, hd_seen_bonus);
+}
+
+static void hd_notice_state_prepare(void)
+{
+	if (!hd_seen_init) {
+		hd_seen_endings = endings_mask;
+		hd_seen_bonus = bonus_mask;
+		hd_seen_init = 1;
+	}
+}
+#endif
+
 static uint8_t *slot_ptr(int i)
 {
+#if VN_HD_PORT
+	if (i >= SLOTS)
+		return save_buf + OFS_HD_SLOTS + (i - SLOTS) * SLOT_BYTES;
+#endif
 	return save_buf + OFS_SLOTS + i * SLOT_BYTES;
 }
 
@@ -1464,9 +1678,15 @@ static void progress_to_buf(void)
 	save_buf[OFS_VITA_PREFS + 2] = (uint8_t)pref_skip_after_choices;
 	save_buf[OFS_VITA_PREFS + 3] = (uint8_t)pref_chapter_select;
 	save_buf[OFS_VITA_PREFS + 4] = 0xa5; /* marca las preferencias extendidas Vita */
+#if VN_HD_PORT
+	save_buf[OFS_VITA_PREFS + 5] = (uint8_t)pref_epilogue_menu;
+#endif
 #endif
 	wr32(save_buf + OFS_ENDINGS, endings_mask);
 	wr32(save_buf + OFS_BONUS, bonus_mask);
+#if VN_HD_PORT
+	hd_notice_state_to_buf();
+#endif
 	memcpy(save_buf + OFS_GALLERY, gallery_seen, sizeof(gallery_seen));
 	memcpy(save_buf + OFS_SEEN, seen, SEEN_BYTES);
 	canvas_bits(save_buf + OFS_CANVAS);
@@ -1500,12 +1720,18 @@ static void progress_from_buf(void)
 		pref_skip_unseen = save_buf[OFS_VITA_PREFS + 1] == 1;
 		pref_skip_after_choices = save_buf[OFS_VITA_PREFS + 2] == 1;
 		pref_chapter_select = save_buf[OFS_VITA_PREFS + 3] == 1;
+#if VN_HD_PORT
+		pref_epilogue_menu = save_buf[OFS_VITA_PREFS + 5] == 1;
+#endif
 	} else {
 		pref_transitions = 2;
 		pref_skip_unseen = 0;
 		pref_skip_after_choices = 1;
 		pref_chapter_select = 1;
 		auto_forward_seconds = 15;
+#if VN_HD_PORT
+		pref_epilogue_menu = 0;
+#endif
 	}
 #endif
 	text_set_default_cps(text_speed_cps);
@@ -1515,10 +1741,17 @@ static void progress_from_buf(void)
 #endif
 	endings_mask = rd32(save_buf + OFS_ENDINGS);
 	bonus_mask = rd32(save_buf + OFS_BONUS);
+#if VN_HD_PORT
+	hd_notice_state_from_buf();
+#endif
 	memcpy(gallery_seen, save_buf + OFS_GALLERY, sizeof(gallery_seen));
 	memcpy(seen, save_buf + OFS_SEEN, SEEN_BYTES);
 	canvas_load(save_buf + OFS_CANVAS);
+#if VN_HD_PORT
+	for (i = 0; i < HD_TOTAL_SLOTS; i++)
+#else
 	for (i = 0; i < SLOTS; i++)
+#endif
 		if (rd32(slot_ptr(i) + 8) > save_number)
 			save_number = rd32(slot_ptr(i) + 8);
 	audio_set_levels(music_level, sfx_level);
@@ -1528,7 +1761,11 @@ static int newest_slot(void)
 {
 	int i, best = -1;
 
+#if VN_HD_PORT
+	for (i = 0; i < HD_TOTAL_SLOTS; i++)
+#else
 	for (i = 0; i < SLOTS; i++)
+#endif
 		if (slot_ptr(i)[0] && (best < 0 || rd32(slot_ptr(i) + 8) > rd32(slot_ptr(best) + 8)))
 			best = i;
 	return best;
@@ -1571,6 +1808,27 @@ static int write_card(const char *msg)
 	return card_state;
 }
 
+#if SNOOT_HD_MENUS
+static int hd_notice_update(void)
+{
+	int kind = hd_notice_kind(endings_mask, bonus_mask, &hd_seen_endings, &hd_seen_bonus);
+
+	if (kind > 0)
+		hd_seen_needs_save = 1;
+	if (hd_seen_needs_save) {
+		const char *err;
+		int result;
+
+		hd_seen_needs_save = 0;
+		result = write_card(TX(T_SAVING_PROGRESS));
+		err = card_error(result);
+		if (err)
+			notice(err, ST_TITLE);
+	}
+	return kind;
+}
+#endif
+
 static void save_slot(int i)
 {
 	uint8_t *s = slot_ptr(i);
@@ -1597,6 +1855,22 @@ static void save_slot(int i)
 	wr32(s + SL_BORN, vm.born_counter);
 	memcpy(s + SL_SPRITES, vm.sprites, sizeof(vm.sprites));
 }
+
+#if VN_HD_PORT
+/* La miniatura es extra; publícala solo tras guardar bien la ranura. */
+static void save_slot_thumbnail(int i)
+{
+	int tw, th;
+	const uint8_t *px = video_thumb_pixels(&tw, &th);
+
+	if (px && save_thumb_write(i, px, tw, th) != SAVE_OK) {
+#ifdef VN_TRACE
+		printf("save: thumb slot=%d result=write-error\n", i + 1);
+		VN_FLUSH_STDOUT();
+#endif
+	}
+}
+#endif
 
 static void load_slot(int i)
 {
@@ -1650,9 +1924,20 @@ static void load_slot(int i)
 
 /* ---------------------------------------------------------------- pantallas */
 enum { UI_SAVE, UI_LOAD };
+#if VN_HD_PORT
+enum { CONF_OVERWRITE, CONF_QUIT, CONF_LOAD, CONF_DELETE };
+#else
 enum { CONF_OVERWRITE, CONF_QUIT };
+#endif
+#if SNOOT_HD_MENUS
+enum { CONF_NAV_TITLE = CONF_DELETE + 1 };
+static State nav_confirm_back;
+#endif
 
 static int ui_cursor, ui_mode, ui_slot, ui_changed, gallery_pos;
+#if VN_HD_PORT
+static int slot_page; /* página visible de ranuras (0..HD_SLOT_PAGES-1); ui_cursor es la ranura absoluta */
+#endif
 static State ui_back;    /* a donde vuelve la pantalla actual con O */
 static State pause_from; /* estado del juego al abrir la pausa */
 static const char *notice_text;
@@ -1758,7 +2043,7 @@ void panel(void)
 
 static void draw_system_panel(void)
 {
-#ifdef VN_VITA_NATIVE_MENU
+#ifdef VN_NATIVE_SNOOT_MENU
 	if (snoot_psp_menu_draw("SYSTEM_MENU"))
 		return;
 #endif
@@ -1775,6 +2060,43 @@ static int extras_list(int *out)
 			out[n++] = i;
 	return n;
 }
+
+#if VN_HD_PORT
+/* El aviso de extras del titulo en los ports HD: Ren'Py abre el menu aunque no haya nada desbloqueado (screens.rpy:
+ * 411-415, los huecos son botones "???" sin accion); solo sin extras declarados se muestra T_EXTRAS_LOCKED. */
+static int extras_title_locked(void)
+{
+	return !extra_count;
+}
+#endif
+
+#if VN_HD_PORT
+/* Ren'Py pinta los botones que faltan sin accion y con el texto "???" (src/extra_chapters_menu.rpy:99-101) */
+#define EXTRAS_LOCKED_LABEL "???"
+
+/* Filas del menu de extras: los desbloqueados en su orden original y despues un "???" hasta completar la lista */
+static int extras_rows(const char **items)
+{
+	int list[MAX_EXTRAS], n = extras_list(list), i;
+
+	for (i = 0; i < n; i++)
+		items[i] = extra_name[list[i]];
+	for (; i < extra_count; i++)
+		items[i] = EXTRAS_LOCKED_LABEL;
+	return extra_count;
+}
+
+/* Fila del menu de extras: capitulo que abre y su punto de entrada, o -1 si esta bloqueada (el boton "???") */
+static int extras_row(int row, uint32_t *offset)
+{
+	int list[MAX_EXTRAS], n = extras_list(list);
+
+	if (row >= n)
+		return -1;
+	*offset = extra_offset[list[row]];
+	return extra_chapter[list[row]];
+}
+#endif
 
 static void go_title(void)
 {
@@ -1803,7 +2125,20 @@ static void open_slots(int mode, State back)
 {
 	ui_mode = mode;
 	ui_back = back;
+#if VN_HD_PORT
+	if (newest_slot() >= 0) {
+		slot_page = newest_slot() / HD_PAGE_SLOTS;
+		ui_cursor = newest_slot();
+	} else {
+		slot_page = 0;
+		ui_cursor = 0;
+	}
+#else
 	ui_cursor = newest_slot() >= 0 ? newest_slot() : 0;
+#endif
+#if SNOOT_HD_MENUS
+	nav_focus = -1;
+#endif
 	state = ST_SLOTS;
 }
 
@@ -1812,17 +2147,30 @@ static void open_options(State back)
 	ui_back = back;
 	ui_cursor = 0;
 	ui_changed = 0;
+#if SNOOT_HD_MENUS
+	nav_focus = -1;
+#endif
 	state = ST_OPTIONS;
 }
 
-/* Filas del titulo: 0 comenzar, 1 continuar, 2 capitulos extra (solo si el juego tiene), 3 galeria, 4 opciones */
+/* Filas del titulo: 0 comenzar, 1 continuar, 2 capitulos extra, 3 galeria, 4 opciones;
+ * en HD 5 = cargar, 6 = extras (galería) y el orden es el del original. */
 static int title_rows(int *row)
 {
 #ifdef VN_NATIVE_SNOOT_MENU
-	/* Conserva las cinco opciones del menú portátil basado en el arte original. */
+	/* Orden del original en HD (screens.rpy main_menu); cinco del menú portátil en el resto. */
+#if SNOOT_HD_MENUS
+	{
+		static const int hd_rows[] = {0, 2, 5, 4, 6};
+
+		memcpy(row, hd_rows, sizeof(hd_rows));
+		return 5;
+	}
+#else
 	static const int original[] = {0, 1, 2, 3, 4};
 	memcpy(row, original, sizeof(original));
 	return 5;
+#endif
 #else
 	int n = 0, i;
 
@@ -1835,7 +2183,11 @@ static int title_rows(int *row)
 
 static void update_title(void)
 {
+#if VN_HD_PORT
+	int rows[6], n = title_rows(rows);
+#else
 	int extras[MAX_EXTRAS], rows[6], n = title_rows(rows);
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 	int touched_row;
 #endif
@@ -1847,9 +2199,65 @@ static void update_title(void)
 		state = ST_DEV;
 		return;
 	}
+/* PS2, y los builds sin menu nativo (PS1/PC, con o sin perfil de medida): siempre lo tuvieron y los escenarios de
+ * capitulos lo usan (1a914d2 lo dejo solo para Vita/PS2 y rompio los recorridos del Test Lab en PC). */
+#elif defined(_EE) || (!defined(__PSP__) && !defined(__vita__) && !defined(__PSL1GHT__) && !defined(__ORBIS__))
+	if (input_down(BTN_L1) && input_down(BTN_R1) && input_pressed(BTN_SELECT) && dev_count) {
+		menu_cursor = menu_top = 0;
+		state = ST_DEV;
+		return;
+	}
 #endif
 	if (ui_cursor >= n)
 		ui_cursor = n - 1;
+#if SNOOT_HD_MENUS
+	{
+		/* Título HD con las entradas del original: UP/DOWN con vuelta y X activa. */
+		if (input_pressed(BTN_UP)) {
+			ui_cursor = (ui_cursor + n - 1) % n;
+			return;
+		}
+		if (input_pressed(BTN_DOWN)) {
+			ui_cursor = (ui_cursor + 1) % n;
+			return;
+		}
+		if (!input_pressed(BTN_CROSS))
+			return;
+		switch (rows[ui_cursor]) {
+		case 0:
+			dev_session = 0;
+			playing_extra = 0;
+			begin(start_chapter, start_offset, 255, 0);
+			break;
+		case 2:
+#if VN_HD_PORT
+			if (extras_title_locked())
+#else
+			if (extras_list(extras) == 0)
+#endif
+				notice(TX(T_EXTRAS_LOCKED), ST_TITLE);
+			else {
+				ui_cursor = 0;
+				state = ST_EXTRAS;
+			}
+			break;
+		case 5:
+			open_slots(UI_LOAD, ST_TITLE);
+			break;
+		case 4:
+			open_options(ST_TITLE);
+			break;
+		case 6:
+			/* Hub Extras del original (T-1105, screens.rpy extras): Ayuda,
+			 * Galería, capítulos con selector y Volver; la galería directa
+			 * era el apaño hasta tener el hub (T-1079). */
+			ui_cursor = 0;
+			state = ST_HUB;
+			break;
+		}
+		return;
+	}
+#endif
 	{
 		int activated = 0;
 #ifdef VN_VITA_NATIVE_MENU
@@ -1875,7 +2283,11 @@ static void update_title(void)
 			open_slots(UI_LOAD, ST_TITLE);
 		break;
 	case 2:
+#if VN_HD_PORT
+		if (extras_title_locked())
+#else
 		if (extras_list(extras) == 0)
+#endif
 			notice(TX(T_EXTRAS_LOCKED), ST_TITLE);
 		else {
 			ui_cursor = 0;
@@ -1898,6 +2310,30 @@ static void update_title(void)
 static void draw_title(void)
 {
 #ifdef VN_NATIVE_SNOOT_MENU
+#if SNOOT_HD_MENUS
+	{
+		/* Entradas y orden del original (screens.rpy main_menu). "Extras" no existe
+		 * como texto del port: es la etiqueta del original. */
+		const char *hd_items[] = {
+			TX(T_TITLE_START), TX(T_TITLE_EXTRAS), TX(T_PAUSE_LOAD), TX(T_TITLE_OPTIONS), "Extras",
+		};
+		char page[16];
+		int kind;
+
+		if (!snoot_psp_menu_draw_title(hd_items, 5, ui_cursor,
+		                               bonus_mask & BONUS_MENU_EPILOGUE ? 1 : 0)) {
+			snprintf(page, sizeof(page), "MENU%d%s", ui_cursor,
+			         bonus_mask & BONUS_MENU_EPILOGUE ? "E" : "");
+			if (!snoot_psp_menu_draw(page)) {
+				draw_center(SCREEN_H / 3, "Faltan los recursos del menú", 255, 128, 128);
+				draw_center(SCREEN_H / 2, "Reinstala la carpeta DATA del port", 128, 128, 128);
+			}
+		}
+		kind = hd_notice_update();
+		hd_draw_notice(kind);
+		return;
+	}
+#endif
 	char page[16];
 	snprintf(page, sizeof(page), "MENU%d%s", ui_cursor, bonus_mask & BONUS_MENU_EPILOGUE ? "E" : "");
 	if (!snoot_psp_menu_draw(page)) {
@@ -1982,44 +2418,282 @@ static void update_pause_menu(void)
 	}
 }
 
+#if SNOOT_HD_MENUS
+/* Columna de navegación del original (screens.rpy `navigation`): la pantalla actual
+ * queda en blanco y el foco de la columna en verde; el resto en amarillo. */
+static int hd_nav_current(void)
+{
+	if (state == ST_OPTIONS)
+		return HD_NAV_OPTIONS;
+	if (state == ST_HELP)
+		return HD_NAV_HELP;
+	return ui_mode == UI_SAVE ? HD_NAV_SAVE : HD_NAV_LOAD;
+}
+
+/* Entradas que existen en el port, en el orden del original: sin Historial/Ayuda/
+ * Borrar (sin esas pantallas); capítulos solo con selector (como el persistent del
+ * original); título solo al venir de la pausa (desde el título no lleva a nada). */
+static int hd_nav_list(int actions[HD_NAV_COUNT])
+{
+	int n = 0;
+
+	if (ui_back == ST_PMENU)
+		actions[n++] = HD_NAV_SAVE;
+	actions[n++] = HD_NAV_LOAD;
+	if (pref_chapter_select)
+		actions[n++] = HD_NAV_CHAPTER;
+	actions[n++] = HD_NAV_OPTIONS;
+	actions[n++] = HD_NAV_HELP;
+	actions[n++] = HD_NAV_BACK;
+	if (ui_back == ST_PMENU)
+		actions[n++] = HD_NAV_TITLE;
+	return n;
+}
+
+static int hd_nav_build(int actions[HD_NAV_COUNT], const char *items[HD_NAV_COUNT])
+{
+	int n = hd_nav_list(actions);
+	int i;
+
+	for (i = 0; i < n; i++)
+		items[i] = hd_nav_label(actions[i]);
+	return n;
+}
+
+static int hd_nav_cur_index(const int *actions, int n, int cur)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		if (actions[i] == cur)
+			return i;
+	return 0;
+}
+
+/* Guarda las opciones al salir por la columna (el camino de O ya lo hace). */
+static int hd_options_flush(void)
+{
+	if (ui_changed) {
+		const char *err = card_error(write_card(TX(T_SAVING_OPTIONS)));
+
+		if (err) {
+			notice(err, ST_OPTIONS);
+			return 0;
+		}
+		ui_changed = 0;
+	}
+	return 1;
+}
+
+/* Mando en la columna: 1 = consumido (el contenido no avanza). IZQUIERDA entra desde
+ * el contenido (en opciones solo si la fila no lo usa, como el slider del original);
+ * DERECHA vuelve al contenido; O en la columna sale de la pantalla por el camino de
+ * O del contenido. */
+static int hd_nav_input(const int *actions, int n, int cur, int left_ok)
+{
+	int id;
+
+	if (nav_focus < 0) {
+		if (input_pressed(BTN_CIRCLE) || !left_ok || !input_pressed(BTN_LEFT))
+			return 0;
+		nav_focus = hd_nav_cur_index(actions, n, cur);
+		return 1;
+	}
+	if (input_pressed(BTN_CIRCLE)) {
+		if (cur != HD_NAV_OPTIONS || hd_options_flush()) {
+			nav_focus = -1;
+			ui_cursor = 0;
+			state = ui_back;
+		}
+	} else if (input_pressed(BTN_UP))
+		nav_focus = (nav_focus + n - 1) % n;
+	else if (input_pressed(BTN_DOWN))
+		nav_focus = (nav_focus + 1) % n;
+	else if (input_pressed(BTN_RIGHT))
+		nav_focus = -1;
+	else if (input_pressed(BTN_CROSS)) {
+		id = actions[nav_focus];
+		if (id == cur) {
+			nav_focus = -1;
+			return 1;
+		}
+		if (cur == HD_NAV_OPTIONS && !hd_options_flush())
+			return 1;
+		if (id == HD_NAV_TITLE) {
+			nav_confirm_back = state;
+			confirm_text = TX(T_CONFIRM_QUIT);
+			confirm_action = CONF_NAV_TITLE;
+			confirm_yes = 0;
+			state = ST_CONFIRM;
+			return 1;
+		}
+		nav_focus = -1;
+		if (id == HD_NAV_BACK) {
+			ui_cursor = 0;
+			state = ui_back;
+			return 1;
+		}
+		switch (id) {
+		case HD_NAV_SAVE:
+			open_slots(UI_SAVE, ui_back);
+			break;
+		case HD_NAV_LOAD:
+			open_slots(UI_LOAD, ui_back);
+			break;
+		case HD_NAV_OPTIONS:
+			open_options(ui_back);
+			break;
+		case HD_NAV_CHAPTER:
+			dev_back = state;
+			menu_cursor = menu_top = 0;
+			state = ST_DEV;
+			break;
+		case HD_NAV_HELP:
+			ui_cursor = 0;
+			state = ST_HELP;
+			break;
+		default:
+			break;
+		}
+		return 1;
+	}
+	return 1;
+}
+#endif
+
 static void do_save(int slot)
 {
 	const char *err;
+#if VN_HD_PORT || defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
+	uint8_t previous[SLOT_BYTES];
+
+	memcpy(previous, slot_ptr(slot), sizeof(previous));
+#endif
 
 	save_slot(slot);
 	err = card_error(write_card(TX(T_SAVING)));
+#if VN_HD_PORT
+	ui_cursor = 2; /* «Guardar» en el menú de pausa. */
+#endif
 	if (err) {
+	#if VN_HD_PORT || defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
+		memcpy(slot_ptr(slot), previous, sizeof(previous));
+	#else
 		slot_ptr(slot)[0] = 0;
+	#endif
 		notice(err, ST_PMENU);
 	} else {
+	#if VN_HD_PORT
+		save_slot_thumbnail(slot);
+	#endif
 	#ifdef VN_TRACE
 		printf("save: slot=%d chapter=%u pc=%lu result=0\n", slot + 1, (unsigned)rd16(slot_ptr(slot) + 2),
 		       (unsigned long)rd32(slot_ptr(slot) + 4));
 	#endif
+#if VN_HD_PORT
+		notice(TX(T_SAVED), ST_PMENU);
+#else
 		notice(TX(T_SAVED), pause_from);
+#endif
 	}
 }
 
 static void update_slots(void)
 {
+#if SNOOT_HD_MENUS
+	{
+		int actions[HD_NAV_COUNT];
+		int n = hd_nav_list(actions);
+
+		if (hd_nav_input(actions, n, hd_nav_current(), !input_pressed(BTN_TRIANGLE)))
+			return;
+	}
+#endif
+#if VN_HD_PORT
+	static char delete_prompt[64];
+
+	if (input_pressed(BTN_CIRCLE)) {
+#ifdef VN_NATIVE_AUDIO
+		audio_native_ui(1);
+#endif
+		ui_cursor = 0;
+#if VN_HD_PORT
+		slot_page = 0;
+		hd_thumbs_drop();
+#endif
+		state = ui_back;
+		return;
+	}
+#if VN_HD_PORT
+	if (input_pressed(BTN_L1)) {
+		slot_page = (slot_page + HD_SLOT_PAGES - 1) % HD_SLOT_PAGES;
+		ui_cursor = slot_page * HD_PAGE_SLOTS + ui_cursor % HD_PAGE_SLOTS;
+		hd_thumbs_drop();
+	}
+	if (input_pressed(BTN_R1)) {
+		slot_page = (slot_page + 1) % HD_SLOT_PAGES;
+		ui_cursor = slot_page * HD_PAGE_SLOTS + ui_cursor % HD_PAGE_SLOTS;
+		hd_thumbs_drop();
+	}
+#endif
+	if (input_pressed(BTN_TRIANGLE) && slot_ptr(ui_cursor)[0]) {
+		ui_slot = ui_cursor;
+		snprintf(delete_prompt, sizeof(delete_prompt), TX(T_CONFIRM_DELETE), ui_slot + 1);
+		confirm_text = delete_prompt;
+		confirm_action = CONF_DELETE;
+		confirm_yes = 0;
+		state = ST_CONFIRM;
+		return;
+	}
+#endif
+#if VN_HD_PORT
+	int r, grid = ui_cursor % HD_PAGE_SLOTS;
+
+	r = list_input(&grid, HD_PAGE_SLOTS);
+	ui_cursor = slot_page * HD_PAGE_SLOTS + grid;
+#else
 	int r = list_input(&ui_cursor, SLOTS);
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 	int row;
-	if (touch_list_row(VITA_SLOTS_TOP, VITA_SLOTS_STEP, VITA_SLOTS_H, SLOTS,
+	if (touch_list_row(VITA_SLOTS_TOP, VITA_SLOTS_STEP, VITA_SLOTS_H,
+#if VN_HD_PORT
+	                   HD_PAGE_SLOTS,
+#else
+	                   SLOTS,
+#endif
 	                   VITA_SLOTS_X, SCREEN_W - VITA_SLOTS_X, &row)) {
+#if VN_HD_PORT
+		ui_cursor = slot_page * HD_PAGE_SLOTS + row;
+#else
 		ui_cursor = row;
+#endif
 		r = 1;
 	}
 #endif
 
 	if (r < 0) {
 		ui_cursor = 0;
+#if VN_HD_PORT
+		slot_page = 0;
+		hd_thumbs_drop();
+#endif
 		state = ui_back;
 		return;
 	}
 	if (r != 1)
 		return;
 	if (ui_mode == UI_LOAD) {
+#if VN_HD_PORT
+		if (slot_ptr(ui_cursor)[0] && ui_back == ST_PMENU) {
+			confirm_text = TX(T_CONFIRM_LOAD);
+			confirm_action = CONF_LOAD;
+			confirm_yes = 0;
+			ui_slot = ui_cursor;
+			state = ST_CONFIRM;
+			return;
+		}
+#endif
 		if (slot_ptr(ui_cursor)[0])
 			load_slot(ui_cursor);
 		return;
@@ -2035,8 +2709,94 @@ static void update_slots(void)
 	do_save(ui_cursor);
 }
 
+#if SNOOT_HD_MENUS
+/* Parrilla HD del original con su navegación (T-921/T-947); también fondo del
+ * diálogo modal (el original lo muestra atenuado detrás). */
+static void hd_draw_slots_live(void)
+{
+#if VN_HD_PORT
+	/* 6 ranuras de la página en la rejilla 3x2 del original, con su fila de páginas. */
+	int i;
+	char num[HD_PAGE_SLOTS][8];
+	char name[HD_PAGE_SLOTS][48];
+	char time[HD_PAGE_SLOTS][16];
+	const char *pnum[HD_PAGE_SLOTS];
+	const char *pname[HD_PAGE_SLOTS];
+	const char *ptime[HD_PAGE_SLOTS];
+
+	for (i = 0; i < HD_PAGE_SLOTS; i++) {
+		int slot = slot_page * HD_PAGE_SLOTS + i;
+		const uint8_t *s = slot_ptr(slot);
+		int ch = s[0] ? rd16(s + 2) : -1;
+		uint32_t secs = s[0] ? rd32(s + 12) / 60 : 0;
+
+		snprintf(num[i], sizeof(num[i]), "%02d", slot % HD_TOTAL_SLOTS + 1);
+		if (s[0]) {
+			snprintf(name[i], sizeof(name[i]), "%s",
+			         ch >= 0 && ch < MAX_CHAPTERS ? chapter_name[ch] : "Capitulo guardado");
+			snprintf(time[i], sizeof(time[i]), "%02d:%02d", (int)(secs / 3600),
+			         (int)(secs / 60 % 60));
+		} else {
+			name[i][0] = '\0';
+			time[i][0] = '\0';
+		}
+		pnum[i] = num[i];
+		pname[i] = name[i];
+		ptime[i] = time[i];
+	}
+	hd_draw_slots(ui_mode == UI_SAVE ? TX(T_SAVE_TITLE) : TX(T_LOAD_TITLE),
+	              nav_focus >= 0 ? -1 : ui_cursor % HD_PAGE_SLOTS, HD_PAGE_SLOTS, pnum, pname, ptime,
+	              TX(T_SLOTS_HELP), slot_page, HD_SLOT_PAGES);
+#else
+	/* Las 3 ranuras en la fila de 3 de hd_menu.c, con capítulo y tiempo; sin textos
+	 * táctiles en consola (T_SLOTS_HELP no los trae). */
+	int i;
+	char num[SLOTS][8];
+	char name[SLOTS][48];
+	char time[SLOTS][16];
+	const char *pnum[SLOTS];
+	const char *pname[SLOTS];
+	const char *ptime[SLOTS];
+
+	for (i = 0; i < SLOTS; i++) {
+		const uint8_t *s = slot_ptr(i);
+		int ch = s[0] ? rd16(s + 2) : -1;
+		uint32_t secs = s[0] ? rd32(s + 12) / 60 : 0;
+
+		snprintf(num[i], sizeof(num[i]), "%02d", i + 1);
+		if (s[0]) {
+			snprintf(name[i], sizeof(name[i]), "%s",
+			         ch >= 0 && ch < MAX_CHAPTERS ? chapter_name[ch] : "Capitulo guardado");
+			snprintf(time[i], sizeof(time[i]), "%02d:%02d", (int)(secs / 3600),
+			         (int)(secs / 60 % 60));
+		} else {
+			name[i][0] = '\0';
+			time[i][0] = '\0';
+		}
+		pnum[i] = num[i];
+		pname[i] = name[i];
+		ptime[i] = time[i];
+	}
+	hd_draw_slots(ui_mode == UI_SAVE ? TX(T_SAVE_TITLE) : TX(T_LOAD_TITLE),
+	              nav_focus >= 0 ? -1 : ui_cursor, SLOTS, pnum, pname, ptime, TX(T_SLOTS_HELP), 0, 1);
+#endif
+	{
+		/* Columna de navegación del original a la izquierda del separador. */
+		int actions[HD_NAV_COUNT];
+		const char *items[HD_NAV_COUNT];
+		int n = hd_nav_build(actions, items);
+
+		hd_draw_nav(items, n, hd_nav_cur_index(actions, n, hd_nav_current()), nav_focus);
+	}
+}
+#endif
+
 static void draw_slots(void)
 {
+#if SNOOT_HD_MENUS
+	hd_draw_slots_live();
+	return;
+#endif
 	int i, newest = newest_slot();
 	char line[96];
 #ifndef VN_VITA_NATIVE_MENU
@@ -2120,14 +2880,49 @@ static void update_confirm(void)
 	if (input_pressed(BTN_LEFT) || input_pressed(BTN_RIGHT) || input_pressed(BTN_UP) || input_pressed(BTN_DOWN))
 		confirm_yes = !confirm_yes;
 	if (input_pressed(BTN_CIRCLE) || (input_pressed(BTN_CROSS) && !confirm_yes) || touch_no) {
+#if SNOOT_HD_MENUS
+		if (confirm_action == CONF_NAV_TITLE) {
+			state = nav_confirm_back;
+			return;
+		}
+#endif
+#if VN_HD_PORT
+		state = confirm_action == CONF_QUIT ? ST_PMENU : ST_SLOTS;
+#else
 		state = confirm_action == CONF_OVERWRITE ? ST_SLOTS : ST_PMENU;
+#endif
 		return;
 	}
 	if (!input_pressed(BTN_CROSS) && !touch_yes)
 		return;
 	if (confirm_action == CONF_OVERWRITE) {
 		do_save(ui_slot);
+#if VN_HD_PORT
+	} else if (confirm_action == CONF_LOAD) {
+		load_slot(ui_slot);
+	} else if (confirm_action == CONF_DELETE) {
+		const char *err;
+		uint8_t previous[SLOT_BYTES];
+		uint8_t *slot = slot_ptr(ui_slot);
+
+		memcpy(previous, slot, sizeof(previous));
+		memset(slot, 0, SLOT_BYTES);
+		err = card_error(write_card(TX(T_SAVING)));
+		if (err) {
+			memcpy(slot, previous, sizeof(previous));
+			notice(err, ST_SLOTS);
+		} else {
+#ifdef VN_TRACE
+			printf("delete: slot=%d result=0\n", ui_slot + 1);
+#endif
+			notice(TX(T_DELETED), ST_SLOTS);
+		}
+#endif
 	} else {
+#if SNOOT_HD_MENUS
+		if (confirm_action == CONF_NAV_TITLE)
+			nav_focus = -1;
+#endif
 		write_card(TX(T_SAVING_PROGRESS));
 		go_title();
 	}
@@ -2135,6 +2930,21 @@ static void update_confirm(void)
 
 static void draw_confirm(void)
 {
+#if SNOOT_HD_MENUS
+	/* Confirmación del original (T-968): modal sobre la pantalla anterior atenuada
+	 * (screens.rpy: modal+zorder 200); la lógica la lleva otro carril (T-965).
+	 * Sin velo cae a la nativa para no dejar la pantalla en negro. */
+	if (hd_confirm_ready()) {
+		if (confirm_action == CONF_QUIT) {
+			draw_system_panel();
+			draw_center(SYS_Y(40), TX(T_PAUSE), 255, 220, 40);
+			draw_list(70, pause_items, 6, ui_cursor, 0);
+		} else
+			hd_draw_slots_live();
+		hd_draw_confirm(confirm_text, confirm_yes ? 0 : 1);
+		return;
+	}
+#endif
 	draw_system_panel();
 	draw_center(SYS_Y(90), confirm_text, 128, 128, 128);
 	font_draw(LAYER_TEXT, SYS_X(120), SYS_Y(120), TX(T_YES), confirm_yes ? 255 : 96, confirm_yes ? 220 : 96,
@@ -2149,11 +2959,29 @@ static void update_options(void)
 	int touch_x = 0, touch_y = 0, touched = input_touch(&touch_x, &touch_y), touch_activate = 0;
 	int touch_left = 0, touch_right = 0;
 #ifdef VN_VITA_NATIVE_MENU
+#if VN_HD_PORT
+	/* Fila "Estilo del menú" (T-1102): duodécima, visible con el final de oro. */
+	int style_rows = 0;
+
+	hd_menu_style(&style_rows, 0);
+	const int option_count = 11 + style_rows;
+#else
 	const int option_count = 11;
+#endif
 #elif defined(VN_NATIVE_SNOOT_MENU)
 	const int option_count = 5;
 #else
 	const int option_count = 3;
+#endif
+#if SNOOT_HD_MENUS
+	{
+		int actions[HD_NAV_COUNT];
+		int n = hd_nav_list(actions);
+
+		/* Las filas 0-4 usan IZQUIERDA para ajustar (como el slider del original). */
+		if (hd_nav_input(actions, n, hd_nav_current(), ui_cursor > 4))
+			return;
+	}
 #endif
 	if (touched) {
 #ifdef VN_VITA_NATIVE_MENU
@@ -2237,6 +3065,15 @@ static void update_options(void)
 		*value = !*value;
 		ui_changed = 1;
 	}
+#if VN_HD_PORT
+	/* T-1102: la fila 10 es "Estilo del menú" cuando está visible (arriba). */
+	if (style_rows && ui_cursor == 10 &&
+	    (input_pressed(BTN_LEFT) || input_pressed(BTN_RIGHT) || input_pressed(BTN_CROSS) ||
+	     touch_activate)) {
+		pref_epilogue_menu = !pref_epilogue_menu;
+		ui_changed = 1;
+	}
+#endif
 	if (ui_cursor == 9 && pref_chapter_select && (input_pressed(BTN_CROSS) || touch_activate)) {
 		dev_back = ST_OPTIONS;
 		menu_cursor = menu_top = 0;
@@ -2283,7 +3120,22 @@ static void draw_bar(int y, const char *label, int level, int sel)
 static void draw_options(void)
 {
 #ifdef VN_NATIVE_SNOOT_MENU
-	snoot_psp_options_draw(music_level, sfx_level, text_speed_cps, auto_forward_seconds, ui_cursor,
+#if SNOOT_HD_MENUS
+	{
+		/* Columna de navegación del original a la izquierda del separador. */
+		int actions[HD_NAV_COUNT];
+		const char *items[HD_NAV_COUNT];
+		int n = hd_nav_build(actions, items);
+
+		hd_draw_nav(items, n, hd_nav_cur_index(actions, n, hd_nav_current()), nav_focus);
+	}
+#endif
+	snoot_psp_options_draw(music_level, sfx_level, text_speed_cps, auto_forward_seconds,
+#if SNOOT_HD_MENUS
+	                       nav_focus >= 0 ? -1 : ui_cursor,
+#else
+	                       ui_cursor,
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 	                       pref_transitions, pref_skip_unseen, pref_skip_after_choices, pref_chapter_select,
 	                       ui_back != ST_TITLE);
@@ -2300,6 +3152,113 @@ static void draw_options(void)
 	            ui_cursor == 2 ? 40 : 128);
 	draw_center(SCREEN_H - SYS_Y(30), TX(T_OPTIONS_HELP), 96, 96, 96);
 }
+
+#if SNOOT_HD_MENUS
+/* Ayuda del mando (gamepad_help, screens.rpy:1341-1367): sin cursor; X/O vuelve
+ * a la pantalla que la abrió y la columna sigue disponible como en opciones. */
+static void update_help(void)
+{
+	int actions[HD_NAV_COUNT];
+	int n = hd_nav_list(actions);
+
+	if (hd_nav_input(actions, n, HD_NAV_HELP, 1))
+		return;
+	if (input_pressed(BTN_CIRCLE) || input_pressed(BTN_CROSS)) {
+		ui_cursor = 0;
+		state = ui_back;
+	}
+}
+
+static void draw_help(void)
+{
+	int actions[HD_NAV_COUNT];
+	const char *items[HD_NAV_COUNT];
+	int n = hd_nav_build(actions, items);
+
+	hd_draw_help();
+	hd_draw_nav(items, n, hd_nav_cur_index(actions, n, hd_nav_current()), nav_focus);
+}
+
+/* Filas del hub Extras (T-1105, screens.rpy extrasnavigation sin About/Mods,
+ * que no aplican en consola): Ayuda, Galería, capítulos con selector y Volver. */
+static int hub_rows(const char **items)
+{
+	int n = 0;
+
+	if (!items)
+		return 3 + (pref_chapter_select ? 1 : 0);
+	items[n++] = TX(T_HELP_TITLE);
+	items[n++] = game_text[T_TITLE_GALLERY];
+	if (pref_chapter_select)
+		items[n++] = hd_nav_label(HD_NAV_CHAPTER);
+	items[n++] = TX(T_BACK);
+	return n;
+}
+
+static void update_hub(void)
+{
+	const char *items[4];
+	int n = hub_rows(items);
+
+	if (ui_cursor >= n)
+		ui_cursor = n - 1;
+	if (input_pressed(BTN_UP)) {
+		ui_cursor = (ui_cursor + n - 1) % n;
+		return;
+	}
+	if (input_pressed(BTN_DOWN)) {
+		ui_cursor = (ui_cursor + 1) % n;
+		return;
+	}
+	if (input_pressed(BTN_CIRCLE)) {
+		ui_cursor = 4;
+		state = ST_TITLE;
+		return;
+	}
+	if (!input_pressed(BTN_CROSS))
+		return;
+	if (ui_cursor == n - 1) {
+		ui_cursor = 4;
+		state = ST_TITLE;
+	} else if (ui_cursor == 1) {
+#ifdef VN_NATIVE_SNOOT_MENU
+		snoot_psp_gallery_open();
+#endif
+		gallery_back = ST_HUB;
+		gallery_pos = 0;
+		state = ST_GALLERY;
+	} else if (ui_cursor == 0) {
+		ui_back = ST_HUB;
+		state = ST_HELP;
+	} else {
+		dev_back = state;
+		menu_cursor = menu_top = 0;
+		state = ST_DEV;
+	}
+}
+
+static void draw_hub(void)
+{
+	const char *items[4];
+	int n = hub_rows(items);
+
+	if (!hd_draw_hub(items, n, ui_cursor, bonus_mask & BONUS_MENU_EPILOGUE ? 1 : 0)) {
+		draw_center(SCREEN_H / 3, "Faltan los recursos del menú", 255, 128, 128);
+		draw_center(SCREEN_H / 2, "Reinstala la carpeta DATA del port", 128, 128, 128);
+	}
+}
+
+/* Al salir de la galería vuelve al hub si vino de él (T-1105); si no, como
+ * siempre al título con el cursor en la fila de volver. */
+static void hub_gallery_returned(void)
+{
+	if (gallery_back == ST_HUB) {
+		gallery_back = ST_TITLE;
+		ui_cursor = hub_rows(0) - 1;
+		state = ST_HUB;
+	}
+}
+#endif
 
 static int gallery_seen_at(int k)
 {
@@ -2334,6 +3293,9 @@ static void update_gallery(void)
 	if (snoot_psp_gallery_update(gallery_seen, gallery_count)) {
 		ui_cursor = 3;
 		state = ST_TITLE;
+#if SNOOT_HD_MENUS
+		hub_gallery_returned();
+#endif
 	}
 	return;
 #endif
@@ -2350,6 +3312,14 @@ static void update_gallery(void)
 		return;
 	}
 	if (input_pressed(BTN_CIRCLE)) {
+#if SNOOT_HD_MENUS
+		if (gallery_back == ST_HUB) {
+			gallery_back = ST_TITLE;
+			ui_cursor = hub_rows(0) - 1;
+			state = ST_HUB;
+			return;
+		}
+#endif
 		ui_cursor = 3;
 		state = ST_TITLE;
 	}
@@ -2395,11 +3365,107 @@ static void draw_gallery(void)
 
 static void update_extras(void)
 {
+#if SNOOT_HD_MENUS
+	/* Capítulos extra del original (T-969, extra_chapters_menu.rpy:42-105):
+	 * primera fila "Return", luego capítulos y "???" sin acción; uiClick en
+	 * capítulo, uiBack en Return/atrás. Sin pantalla intermedia (T-857). */
+	{
+		const char *rows[MAX_EXTRAS + 1];
+		uint32_t off = 0;
+		int chapter, n, rx, ry, rw, rmax, rsp, rbw, rbh, rvis, rfirst, i;
+		int ex, ey;
+
+		rows[0] = "Return";
+		n = extras_rows(rows + 1) + 1;
+		if (ui_cursor >= n)
+			ui_cursor = n - 1;
+		hd_extras_rects(&rx, &ry, &rw, &rmax, &rsp, &rbw, &rbh);
+		rvis = (rmax + rsp) / (rbh + rsp);
+		if (rvis < 1)
+			rvis = 1;
+		if (rvis > n)
+			rvis = n;
+		rfirst = hd_extras_first_row(n, ui_cursor, rvis);
+#ifdef VN_VITA_NATIVE_MENU
+		if (input_touch(&ex, &ey)) {
+			int bx = rx + (rw - rbw) / 2;
+
+			for (i = 0; i < n - rfirst && i < rvis; i++) {
+				int by = ry + i * (rbh + rsp);
+
+				if (ex >= bx && ex < bx + rbw && ey >= by && ey < by + rbh) {
+					ui_cursor = rfirst + i;
+					if (ui_cursor == 0) {
+#ifdef VN_NATIVE_AUDIO
+						audio_native_ui(1);
+#endif
+						ui_cursor = 2;
+						state = ST_TITLE;
+					} else {
+						chapter = extras_row(ui_cursor - 1, &off);
+#ifdef VN_NATIVE_AUDIO
+						audio_native_ui(0);
+#endif
+						if (chapter >= 0) {
+							dev_session = 0;
+							begin(chapter, off, 255, 0);
+							playing_extra = 1;
+						}
+					}
+					return;
+				}
+			}
+		}
+#endif
+		if (input_pressed(BTN_UP))
+			ui_cursor = (ui_cursor + n - 1) % n;
+		if (input_pressed(BTN_DOWN))
+			ui_cursor = (ui_cursor + 1) % n;
+		if (input_pressed(BTN_CROSS)) {
+			if (ui_cursor == 0) {
+#ifdef VN_NATIVE_AUDIO
+				audio_native_ui(1);
+#endif
+				ui_cursor = 2;
+				state = ST_TITLE;
+			} else {
+				chapter = extras_row(ui_cursor - 1, &off);
+#ifdef VN_NATIVE_AUDIO
+				audio_native_ui(0);
+#endif
+				if (chapter < 0)
+					return; /* "???" sin acción (extra_chapters_menu.rpy:99-101) */
+				dev_session = 0;
+				begin(chapter, off, 255, 0);
+				playing_extra = 1;
+			}
+		}
+		if (input_pressed(BTN_CIRCLE)) {
+#ifdef VN_NATIVE_AUDIO
+			audio_native_ui(1);
+#endif
+			ui_cursor = 2;
+			state = ST_TITLE;
+		}
+		return;
+	}
+#endif
+#if VN_HD_PORT
+	uint32_t offset = 0;
+	int chapter, r = list_input(&ui_cursor, extra_count);
+#else
 	int list[MAX_EXTRAS], n = extras_list(list), r = list_input(&ui_cursor, n);
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 	int row;
 	if (touch_list_row(SYS_Y(50), font_line_height() + font_line_height() * 2 / 7,
-	                   font_line_height() + 2, n, SYS_X(20), SCREEN_W - SYS_X(20), &row)) {
+	                   font_line_height() + 2,
+#if VN_HD_PORT
+	                   extra_count,
+#else
+	                   n,
+#endif
+	                   SYS_X(20), SCREEN_W - SYS_X(20), &row)) {
 		ui_cursor = row;
 		r = 1;
 	}
@@ -2412,18 +3478,51 @@ static void update_extras(void)
 	}
 	if (r != 1)
 		return;
+#if VN_HD_PORT
+	chapter = extras_row(ui_cursor, &offset);
+	if (chapter < 0)
+		return; /* la fila "???" es un boton sin accion: suena el click de arriba y no pasa nada */
+	dev_session = 0;
+	begin(chapter, offset, 255, 0);
+#else
 	dev_session = 0;
 	begin(extra_chapter[list[ui_cursor]], extra_offset[list[ui_cursor]], 255, 0);
+#endif
 	playing_extra = 1;
 }
 
 static void draw_extras(void)
 {
+#if SNOOT_HD_MENUS
+	/* Capítulos extra del original (T-969): columna derecha con botones y
+	 * "Return" primero; sin arte cae a la lista antigua. */
+	{
+		const char *rows[MAX_EXTRAS + 1];
+		int n;
+
+		rows[0] = "Return";
+		n = extras_rows(rows + 1) + 1;
+#if VN_HD_PORT
+		/* T-1102: en estilo Epílogo los botones usan template_idle_epilogue, como el original. */
+		if (hd_extras_draw(rows, n, ui_cursor,
+		                   (bonus_mask & BONUS_MENU_EPILOGUE) || pref_epilogue_menu ? 1 : 0))
+			return;
+#else
+		if (hd_extras_draw(rows, n, ui_cursor, bonus_mask & BONUS_MENU_EPILOGUE ? 1 : 0))
+			return;
+#endif
+	}
+#endif
+#if VN_HD_PORT
+	const char *items[MAX_EXTRAS];
+	int n = extras_rows(items);
+#else
 	int list[MAX_EXTRAS], n = extras_list(list), i;
 	const char *items[MAX_EXTRAS];
 
 	for (i = 0; i < n; i++)
 		items[i] = extra_name[list[i]];
+#endif
 	draw_system_panel();
 	draw_center(SYS_Y(24), TX(T_EXTRAS_TITLE), 255, 220, 40);
 	draw_list(50, items, n, ui_cursor, 0);
@@ -2602,7 +3701,9 @@ static void update_imgmenu(void)
 
 static void update_menu(void)
 {
+#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
 	int tx, ty, touched = input_touch(&tx, &ty), row;
+#endif
 	if (vm.menu_img) {
 		update_imgmenu();
 		return;
@@ -2611,6 +3712,7 @@ static void update_menu(void)
 		menu_cursor--;
 	if (input_pressed(BTN_DOWN) && menu_cursor < vm.menu_n - 1)
 		menu_cursor++;
+#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
 	if (touched && snoot_psp_choice_hit(tx, ty, vm.menu_n, menu_cursor, &row)) {
 		menu_cursor = row;
 		vm.choice = menu_order[menu_cursor];
@@ -2620,6 +3722,7 @@ static void update_menu(void)
 		state = ST_RUN;
 		return;
 	}
+#endif
 	if (input_pressed(BTN_CROSS)) {
 		vm.choice = menu_order[menu_cursor];
 #ifdef VN_VITA_NATIVE_MENU
@@ -2645,6 +3748,20 @@ static int capture(void *user, const Vm *v, const VmSprite *s, VmLook *out)
 	return !skip_mode && scene_capture(v, s, (int)(v->now - s->shown_at), out);
 }
 
+#if defined(__PSL1GHT__) && defined(VN_NATIVE_AUDIO)
+/* Apagado del audio nativo antes de salir; vive en platforms/sdl/audio_native.c, solo para PSL1GHT. */
+extern void audio_native_shutdown(void);
+#endif
+
+#if defined(__PROSPERO__) && defined(VN_NATIVE_AUDIO)
+/* Salida limpia en PS5: el apagado lo hace el main() del fork SDL (src/main/ps5/SDL_ps5_main.c), que no enlazamos
+ * porque chocaria con nuestro main; atexit cierra el audio nativo y SDL (video incluido) dentro del exit(0) de
+ * input.c, antes de devolver el control a elfldr. SDL_Quit es API publica de SDL2
+ * (ps5-payload-sdk/include/SDL2/SDL.h:223). */
+extern void audio_native_shutdown(void);
+extern void SDL_Quit(void);
+#endif
+
 int main(int argc, const char *argv[])
 {
 	static const VmHost host = {0, chapter_loader, notify, capture};
@@ -2653,6 +3770,17 @@ int main(int argc, const char *argv[])
 	video_init();
 	cd_init();
 	audio_init();
+#if defined(__PSL1GHT__) && defined(VN_NATIVE_AUDIO)
+	/* La salida va por exit(0) desde input.c, no por el final de main: atexit apaga los hilos de audio dentro del
+	 * propio exit, antes de que el proceso muera y RPCS3 vea el access violation. */
+	atexit(audio_native_shutdown);
+#endif
+#if defined(__PROSPERO__) && defined(VN_NATIVE_AUDIO)
+	/* atexit corre en orden inverso al registro: primero se une el hilo de decodificacion (con SDL aun vivo)
+	 * y despues SDL_Quit cierra video y audio antes de devolver el control a elfldr. */
+	atexit(SDL_Quit);
+	atexit(audio_native_shutdown);
+#endif
 	vn_platform_set(
 	    vn_platform_default_ops()); /* el nucleo (chapter, text) lee archivos y dibuja la fuente por aqui */
 	{
@@ -2708,6 +3836,9 @@ int main(int argc, const char *argv[])
 				progress_from_buf();
 			else
 				memset(save_buf, 0, sizeof(save_buf));
+#if VN_HD_PORT
+			hd_notice_state_prepare();
+#endif
 			while (video_vblank_count() - t0 < 150) {
 				draw_center(SYS_Y(90), TX(T_BOOT_TITLE), 255, 220, 40);
 				draw_center(SYS_Y(108), TX(T_BOOT_AUTHOR), 128, 128, 128);
@@ -2740,7 +3871,7 @@ int main(int argc, const char *argv[])
 					))) {
 			printf("hb: it=%lu cuadros=%u estado=%d autoplay=%lu\n", hb_it, (unsigned)video_frames(), state,
 			       (unsigned long)autotest_autoplay);
-			fflush(stdout);
+			VN_FLUSH_STDOUT();
 		}
 #endif
 
@@ -2762,6 +3893,15 @@ int main(int argc, const char *argv[])
 		if ((state == ST_SAY || state == ST_MENU) && input_pressed(BTN_START)) {
 			pause_from = state;
 			pause_opened = video_frames();
+#if VN_HD_PORT
+			/* La pantalla aún muestra el juego; se guarda reducida al guardar la ranura. */
+			{
+				int tw, th;
+
+				hd_thumb_size(&tw, &th);
+				video_thumb_grab(tw, th);
+			}
+#endif
 			skip_mode = 0;
 			ui_cursor = 0;
 			state = ST_PMENU;
@@ -2784,6 +3924,9 @@ int main(int argc, const char *argv[])
 		}
 
 		VN_ETAPA(8); /* maquina de estados: run_vm, skip_step, scene_sync y el update del estado actual */
+#if SNOOT_HD_MENUS
+		State frame_state = state;
+#endif
 		if (state == ST_RUN)
 			run_vm();
 		skip_step();
@@ -2824,6 +3967,14 @@ int main(int argc, const char *argv[])
 		case ST_OPTIONS:
 			update_options();
 			break;
+#if SNOOT_HD_MENUS
+		case ST_HELP:
+			update_help();
+			break;
+		case ST_HUB:
+			update_hub();
+			break;
+#endif
 		case ST_GALLERY:
 			update_gallery();
 			break;
@@ -2855,6 +4006,32 @@ int main(int argc, const char *argv[])
 		/* La página del menú no ocupa memoria durante la historia. */
 		if (state != ST_TITLE && state != ST_GALLERY && state != ST_OPTIONS)
 			snoot_psp_menu_release();
+#endif
+#if SNOOT_HD_MENUS
+		/* El modal conserva su velo durante todos sus cuadros y lo suelta al cerrarse,
+		 * también al cancelar de vuelta a ranuras, sin liberar el arte de ese menú. */
+		if (frame_state == ST_CONFIRM && state != ST_CONFIRM)
+			hd_confirm_release();
+		/* El aviso/destello del título no se repite a la vuelta (persistent.old_*). */
+		if (frame_state == ST_TITLE && state != ST_TITLE)
+			hd_notice_clear();
+		/* D25: el arte HD tampoco queda residente al entrar al juego. */
+		if (state != ST_TITLE && state != ST_HUB && state != ST_GALLERY && state != ST_OPTIONS && state != ST_SLOTS &&
+		    state != ST_CONFIRM && state != ST_HELP)
+			hd_menu_release();
+		/* D25: la galería y los extras liberan miniaturas y botones al salir. */
+		if (state != ST_GALLERY && state != ST_EXTRAS)
+			hd_gallery_release();
+#endif
+#if VN_HD_PORT
+		/* La miniatura retenida de la pausa caduca al volver al juego (no al entrar en pausa: ST_PMENU la
+		 * conserva hasta guardar; la ayuda tampoco la toca). */
+		if (state != ST_TITLE && state != ST_GALLERY && state != ST_OPTIONS && state != ST_SLOTS &&
+#if SNOOT_HD_MENUS
+		    state != ST_HUB && state != ST_HELP &&
+#endif
+		    state != ST_CONFIRM && state != ST_PMENU)
+			video_thumb_drop();
 #endif
 
 		transition_offset();
@@ -2897,6 +4074,14 @@ int main(int argc, const char *argv[])
 		case ST_OPTIONS:
 			draw_options();
 			break;
+#if SNOOT_HD_MENUS
+		case ST_HELP:
+			draw_help();
+			break;
+		case ST_HUB:
+			draw_hub();
+			break;
+#endif
 		case ST_GALLERY:
 			draw_gallery();
 			break;
@@ -2931,8 +4116,17 @@ int main(int argc, const char *argv[])
 		}
 		if (debug)
 			draw_debug(fps);
+#if SNOOT_HD_MENUS
+		/* Indicador de salto del original (T-1081): caja con texto y flechas
+		 * animadas; al salir del salto se suelta su arte (D25). */
+		if (skip_mode)
+			hd_draw_skip(video_frames());
+		else
+			hd_skip_release();
+#else
 		if (skip_mode)
 			font_draw(LAYER_DEBUG, SCREEN_W - 84, 12, TX(T_SKIPPING), 255, 220, 40);
+#endif
 		VN_ETAPA(32);
 		video_flip();
 	}

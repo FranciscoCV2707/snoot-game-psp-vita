@@ -4,8 +4,10 @@ import json
 import re
 
 from tools.snoot_source.compiler.images import ImageTable, literal
+from tools.snoot_source.compiler.lower import CompileError
 from tools.snoot_source.compiler.rpy_parser import Define, Label, Transform, flatten, parse_file
 from tools.snoot_source.compiler.translations import Translations
+from tools.snoot_source.tables import literal_after
 
 from tools.snoot_source.config import GAME
 
@@ -15,6 +17,7 @@ BUILTIN_POSITIONS = {
     "topleft": (0.0, 0.0), "top": (0.5, 0.0), "topright": (1.0, 0.0),
 }
 POS_RE = re.compile(r"\b(xalign|yalign)\s+(-?[\d.]+)")
+EXTRA_LIMIT = 10  # MAX_EXTRAS de engine/app/main.c:47; el motor no guarda mas filas
 
 
 def chapter_sort_key(path):
@@ -22,6 +25,33 @@ def chapter_sort_key(path):
     if not m:
         return (2, 99, path.name)
     return (1 if m.group(1) else 0, int(m.group(2)), path.name)
+
+
+def extra_chapters(text):
+    """(titulo, etiqueta) de cada capitulo extra, leidos del literal `ex_chapters` del menu original.
+
+    Antes se sacaban con una regex de una sola linea: un salto de linea en el `.rpy` dejaba la lista corta sin
+    avisar. El literal vive dentro de un `init python:`, asi que no vale `extract_literal` (reclama
+    `define NOMBRE = ...`, syntax.py:22) y se usa `literal_after`, que ademas quita las llamadas `_()` de traduccion.
+    """
+    if "ex_chapters = " not in text:
+        raise CompileError("src/extra_chapters_menu.rpy: no se encuentra la lista ex_chapters")
+    entries = []
+    for item in literal_after(text, "ex_chapters"):
+        if not isinstance(item, (list, tuple)) or len(item) != 2 or not all(isinstance(part, str) for part in item):
+            raise CompileError(f"src/extra_chapters_menu.rpy: entrada de ex_chapters fuera de forma: {item!r}")
+        entries.append((item[0], item[1]))
+    numbers = []
+    for _, label in entries:
+        m = re.fullmatch(r"chapter_x(\d+)", label)
+        if not m:
+            raise CompileError(f"src/extra_chapters_menu.rpy: etiqueta de extra inesperada: {label!r}")
+        numbers.append(int(m.group(1)))
+    if numbers != list(range(1, len(numbers) + 1)):
+        raise CompileError(f"src/extra_chapters_menu.rpy: extras desordenados o incompletos: {numbers}")
+    if len(numbers) > EXTRA_LIMIT:
+        raise CompileError(f"src/extra_chapters_menu.rpy: {len(numbers)} extras y el motor guarda {EXTRA_LIMIT}")
+    return entries
 
 
 class Chapter:
@@ -57,7 +87,7 @@ class Project:
         self.base_chapters = list(extract_literal(chapter_text, "BASE_CHAPTERS"))
         self.ending_routes = extract_literal(chapter_text, "ENDING_ROUTES")
         extra_text = (GAME / "src" / "extra_chapters_menu.rpy").read_text(encoding="utf-8-sig")
-        self.extra_chapters = re.findall(r'_\("([^"]+)"\),\s*"(chapter_\w+)"', extra_text)
+        self.extra_chapters = extra_chapters(extra_text)
         self.defaults = self._load_defaults()
         gallery = json.loads((GAME / "src" / "gallery_dataset.json").read_text(encoding="utf-8-sig"))
         self.gallery_images = {item["name"]: item["image"] for tab in gallery["tabs"] for item in tab.get("items", [])}

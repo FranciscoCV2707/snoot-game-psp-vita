@@ -1,16 +1,16 @@
-"""Compilador del fuente Ren'Py al bytecode portátil del perfil Vita.
+"""Compilador del fuente Ren'Py al bytecode portátil del perfil PSP.
 """
 import json
 
 from tools.snoot_source.config import PROFILE
 from tools.snoot_source.compiler import assemble
-from tools.snoot_source.compiler.atl import build_anim_table
-from tools.snoot_source.compiler.lower import CompileError, Inst, Lowerer, Registry
-from tools.snoot_source.compiler.opcodes import OP_CODE
+from tools.snoot_source.compiler.atl import CURVE_LINEAR, build_anim_table, encode_keys, image_size
+from tools.snoot_source.compiler.lower import ChapterIR, CompileError, Inst, Lowerer, Registry
+from tools.snoot_source.compiler.opcodes import OP_CODE, Z_KEEP
 from tools.snoot_source.compiler.project import GAME, Project
 
 from tools.snoot_source.config import DATA as OUT
-# El perfil Vita se fija en config.py.
+# El perfil PSP se fija en config.py.
 
 
 
@@ -82,6 +82,9 @@ def register_ui(project, registry):
 def story_insts(project, registry):
     """STORY.VNB: valores iniciales, capitulos base, eleccion de ruta y cadena de la ruta (de src/storyline.rpy)."""
     insts = []
+    story_anims = []  # tabla ANIM propia de STORY (pan del fondo e intro con zoom de los creditos HD)
+    # Solo perfiles HD (T-1082): psp/vita/ps2 compilan exactamente la secuencia de antes.
+    hd = PROFILE.name in ("ps3", "ps4", "ps5")
 
     def emit(_name, **args):
         insts.append(Inst(_name, args, 0, "STORY"))
@@ -121,23 +124,92 @@ def story_insts(project, registry):
         label(f"story.skip{num}")
     emit("HALT")
 
-    # label lending de src/credits.rpy: musica, creditos (los dibuja el motor) y la imagen final de las rutas 3 y 4
+    # label lending de src/credits.rpy: musica, creditos (los dibuja el motor) y la imagen final de las rutas 3 y 4.
+    # En HD ademas: fondo con paneo, intro de ruta 4, bocetos y musica final como el original (T-1082).
     def image(name):
         return registry.image_id(project.images.resolve(name.split()))[0]
 
     def track(path):
         return registry.audio_id(path)
 
+    def story_anim(keys):
+        anim = (0, tuple(encode_keys(keys)), ())
+        if anim in story_anims:
+            return story_anims.index(anim) + 1
+        story_anims.append(anim)
+        return len(story_anims)
+
+    def bg_pan_anim(key, x0, y0, x1, y1, seconds):
+        """Pan del fondo como `scene X at Pan(...)` (atl.compile_pan): esquina de la vista en 1920x1080."""
+        w, h = image_size(project, key)
+
+        def frac(px, py):
+            return {"x": px / (w - 1920.0) if w > 1920.0 else 0.0,
+                    "y": py / (h - 1080.0) if h > 1080.0 else 0.0, "alpha": 1.0, "zoom": 1.0,
+                    "xzoom": 1.0, "rotate": 0.0, "r": 1.0, "g": 1.0, "b": 1.0, "clip": 1.0}
+
+        return story_anim([(0.0, frac(x0, y0), CURVE_LINEAR), (seconds, frac(x1, y1), CURVE_LINEAR)])
+
+    def zoom_anim(seconds, target):
+        """Zoom lineal centrado para la intro de ruta 4 (`linear 6 zoom 1.2`, credits.rpy:299)."""
+        base = {"x": 0.5, "y": 0.5, "alpha": 1.0, "xzoom": 1.0, "rotate": 0.0,
+                "r": 1.0, "g": 1.0, "b": 1.0, "clip": 1.0}
+        return story_anim([(0.0, dict(base, zoom=1.0), CURVE_LINEAR),
+                           (seconds, dict(base, zoom=target), CURVE_LINEAR)])
+
+    art_tag = registry.tag("creditsart") if hd else 0
+
+    def show_art(name, pos_name, anim=0):
+        emit("SHOW", tag=art_tag, image=image(name), pos=project.positions[pos_name],
+             z=Z_KEEP, flags=0, anim=anim)
+
     label("story.credits")
     cmp("ending_route_number", "==", 4)
     emit("JUMP_IF_FALSE", target="story.credits.other")
-    emit("MUSIC_QUEUE", track=track("audio/OST/amberlight brillance live end.ogg"))
+    if hd:
+        # Intro de ruta 4 (credits.rpy:293-310): logo con zoom 6 s y pausas; la musica del 14D sigue sonando.
+        show_art("snootgame_big", "truecenter", anim=zoom_anim(6.0, 1.2))
+        emit("TRANSITION", type=1, a=30, b=0, c=0)
+        emit("PAUSE", frames=30, flags=1)
+        emit("PAUSE", frames=105, flags=1)
+        emit("PAUSE", frames=120, flags=1)
+        emit("HIDE", tag=art_tag)
+        emit("TRANSITION", type=1, a=30, b=0, c=0)
+    else:
+        emit("MUSIC_QUEUE", track=track("audio/OST/amberlight brillance live end.ogg"))
     emit("JUMP", target="story.credits.roll")
     label("story.credits.other")
     emit("MUSIC_PLAY", track=track("audio/OST/Dino Destiny Reader.ogg"), fade=0, flags=0)
     label("story.credits.roll")
+    if hd:
+        # Fondo con paneo de 78 s como el original (credits.rpy:325, Pan((0,-1080),(0,8100),78)).
+        base_key = project.images.resolve("credits_base".split())
+        emit("SCENE", image=image("credits_base"),
+             anim=bg_pan_anim(base_key, 0.0, -1080.0, 0.0, 8100.0, 78.0))
     emit("SPECIAL", id=2)
-    emit("MUSIC_STOP", fade=50)
+    if hd:
+        # live-end al final como en credits.rpy:331 (antes iba en cola al inicio y nunca sonaba).
+        cmp("ending_route_number", "==", 4)
+        emit("JUMP_IF_FALSE", target="story.credits.sketch")
+        emit("MUSIC_QUEUE", track=track("audio/OST/amberlight brillance live end.ogg"))
+        label("story.credits.sketch")
+        # Bocetos al pie como el original (credits.rpy:249-255): una vista estatica tras el roll.
+        cmp("ending_route_number", "==", 2)
+        emit("JUMP_IF_FALSE", target="story.credits.sk3")
+        show_art("b_sketch", "center")
+        emit("JUMP", target="story.credits.skdone")
+        label("story.credits.sk3")
+        cmp("ending_route_number", "==", 3)
+        emit("JUMP_IF_FALSE", target="story.credits.sk4")
+        show_art("c_sketch", "center")
+        emit("JUMP", target="story.credits.skdone")
+        label("story.credits.sk4")
+        show_art("d_sketch", "center")
+        label("story.credits.skdone")
+        emit("PAUSE", frames=180, flags=1)
+        emit("HIDE", tag=art_tag)
+    else:
+        emit("MUSIC_STOP", fade=50)
     emit("SCENE", image=image("black"), anim=0)
     emit("TRANSITION", type=1, a=180, b=0, c=0)
     emit("PAUSE", frames=120, flags=1)
@@ -151,12 +223,14 @@ def story_insts(project, registry):
         emit("TRANSITION", type=1, a=120, b=0, c=0)
         emit("PAUSE", frames=60, flags=1)
         label(f"story.credits.n{num}")
+    if hd:
+        emit("MUSIC_STOP", fade=50)
     emit("END")
-    return insts
+    return insts, story_anims
 
 
 FONT_PATH = GAME / "gui" / "fonts" / "FallingSky.otf"
-TEXT_WIDTH = PROFILE.text_width    # píxeles útiles de la caja Vita
+TEXT_WIDTH = PROFILE.text_width    # píxeles útiles de la caja PSP
 TEXT_LINES = 3
 CHOICE_WIDTH = PROFILE.choice_width
 CHOICE_LINES = 3
@@ -191,12 +265,16 @@ def compile_all(out=OUT):
     result.text_stats = paginate_strings(result)
     gallery = register_gallery(project, registry)
     register_ui(project, registry)
-    story = story_insts(project, registry)
+    story, story_anims = story_insts(project, registry)
 
     # --- primera pasada: offsets de etiquetas de cada capitulo
     units = [(ch.index, ch.name, result.irs[ch.index].insts) for ch in project.chapters]
     story_index = len(project.chapters)
     units.append((story_index, "STORY", story))
+    story_ir = ChapterIR(None)
+    story_ir.insts = story
+    story_ir.anims = story_anims
+    result.irs[story_index] = story_ir
     layouts = {idx: assemble.layout(insts) for idx, _, insts in units}
 
     def entry_resolver(chapter, label):

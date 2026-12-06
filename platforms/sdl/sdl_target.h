@@ -39,7 +39,7 @@
 
 /* PC */
 #if !defined(__PSP__) && !defined(__vita__) && !defined(__3DS__) && !defined(__WII__) && !defined(NXDK) &&             \
-    !defined(__SWITCH__) && !defined(_EE) && !defined(__ORBIS__) && !defined(__PSL1GHT__)
+    !defined(__SWITCH__) && !defined(_EE) && !defined(__ORBIS__) && !defined(__PSL1GHT__) && !defined(__PROSPERO__)
 #define SDL_TARGET_DATA_DIR             "."
 #define SDL_TARGET_SAVE_DIR             "build/pc/save"
 #define SDL_TARGET_WINDOW_W             960
@@ -58,6 +58,14 @@
 #define SDL_TARGET_MKDIR_WITH_MODE      0
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            512 /* cache de res.c; ~131 KB/imagen RGBA de media (706 medidas) */
+#endif
+/* El backend nuevo (alfa por texel, copias de transicion encadenadas) queda para los puertos HD. El PC lo compila
+ * solo cuando mide uno de esos perfiles: --profile ps3/ps4 le pasa SDL_TARGET_VIEW_W >= 1280. Sin perfil, el
+ * codigo de main. */
+#if defined(SDL_TARGET_VIEW_W) && SDL_TARGET_VIEW_W >= 1280
+#define SDL_TARGET_HD_PORT              1
+#else
+#define SDL_TARGET_HD_PORT              0
 #endif
 
 /* PSP */
@@ -115,18 +123,25 @@ static inline int psp_find_game_base(char *out, int n)
 	return psp_find_game_base_with(out, n, psp_game_data_exists);
 }
 #define SDL_TARGET_FIND_GAME_BASE(out, n) psp_find_game_base((out), (n))
+#define SDL_TARGET_HD_PORT              0
 
 /* PS2 (ps2sdk) */
 #elif defined(_EE)
 #define SDL_TARGET_DATA_DIR             "host:disc"
+/* Memory card del puerto 1. Los escenarios del Test Lab (VN_TRACE) no deben heredar partidas de la corrida
+ * anterior, asi que solo guardan en la tarjeta si se pide con -DVN_PS2_SAVE_MC. */
+#if defined(VN_TRACE) && !defined(VN_PS2_SAVE_MC)
 #define SDL_TARGET_SAVE_DIR             "build/pc/save"
+#else
+#define SDL_TARGET_SAVE_DIR             "mc0:/SNOOTGAME"
+#endif
 #define SDL_TARGET_WINDOW_W             640
 #define SDL_TARGET_WINDOW_H             448
 #define SDL_TARGET_MANUAL_SCALE         0
 #define SDL_TARGET_USE_LOGICAL_SIZE     1
 #define SDL_TARGET_INIT_FLAGS           (SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO)
 #define SDL_TARGET_SET_MAIN_READY       0
-#define SDL_TARGET_RENDERER_FLAGS       SDL_RENDERER_SOFTWARE
+#define SDL_TARGET_RENDERER_FLAGS       (SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC)
 #define SDL_TARGET_HAS_GAME_CONTROLLER  0
 #define SDL_TARGET_FLUSH_STDOUT_ENABLED 0
 #define SDL_TARGET_PSP_MODULE_INFO      0
@@ -136,6 +151,7 @@ static inline int psp_find_game_base(char *out, int n)
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            24 /* 32 MB RAM / 4 MB GS: 24 imagenes ~ 3 MB de texturas */
 #endif
+#define SDL_TARGET_HD_PORT              0
 
 /* PS Vita */
 #elif defined(__vita__)
@@ -212,6 +228,7 @@ static inline void vita_set_main_ready(void)
 	SDL_SetHint(SDL_HINT_RENDER_DRIVER, "VITA gxm");
 }
 #define SDL_SetMainReady() vita_set_main_ready()
+#define SDL_TARGET_HD_PORT              0
 
 /* Nintendo 3DS */
 #elif defined(__3DS__)
@@ -234,6 +251,7 @@ static inline void vita_set_main_ready(void)
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            32 /* 128/256 MB: 32 imagenes ~ 4 MB de texturas */
 #endif
+#define SDL_TARGET_HD_PORT              0
 
 /* Wii */
 #elif defined(__WII__)
@@ -256,6 +274,7 @@ static inline void vita_set_main_ready(void)
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            32 /* 24+64 MB: 32 imagenes ~ 4 MB de texturas */
 #endif
+#define SDL_TARGET_HD_PORT              0
 
 /* Xbox clasica (nxdk) */
 #elif defined(NXDK)
@@ -278,6 +297,7 @@ static inline void vita_set_main_ready(void)
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            32 /* 64 MB unificada: 32 imagenes ~ 4 MB de texturas */
 #endif
+#define SDL_TARGET_HD_PORT              0
 
 /* Nintendo Switch */
 #elif defined(__SWITCH__)
@@ -300,9 +320,11 @@ static inline void vita_set_main_ready(void)
 #ifndef SDL_TARGET_RES_CACHE
 #define SDL_TARGET_RES_CACHE            256 /* 4 GB: 256 imagenes ~ 33 MB de texturas */
 #endif
+#define SDL_TARGET_HD_PORT              0
 
 /* PS4 (OpenOrbis) */
 #elif defined(__ORBIS__)
+#define SDL_TARGET_PCM_STEREO           1
 #define SDL_TARGET_DATA_DIR             "/data/snoot"
 #define SDL_TARGET_SAVE_DIR             "/data/snoot/save"
 #define SDL_TARGET_WINDOW_W             1920
@@ -311,7 +333,7 @@ static inline void vita_set_main_ready(void)
 #define SDL_TARGET_USE_LOGICAL_SIZE     0
 #define SDL_TARGET_INIT_FLAGS           (SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO)
 #define SDL_TARGET_SET_MAIN_READY       1
-#define SDL_TARGET_RENDERER_FLAGS       0
+#define SDL_TARGET_RENDERER_FLAGS       SDL_RENDERER_ACCELERATED
 #define SDL_TARGET_HAS_GAME_CONTROLLER  0
 #define SDL_TARGET_HAS_JOYSTICK         1
 #define SDL_TARGET_FLUSH_STDOUT_ENABLED 1
@@ -319,13 +341,52 @@ static inline void vita_set_main_ready(void)
 #define SDL_TARGET_NEEDS_FAT_INIT       0
 #define SDL_TARGET_HAS_RENDER_GEOMETRY  1
 #define SDL_TARGET_MKDIR_WITH_MODE      1
-#define SDL_TARGET_VIEW_X               320
-#define SDL_TARGET_VIEW_Y               60
-#define SDL_TARGET_VIEW_W               1280
-#define SDL_TARGET_VIEW_H               960
-#ifndef SDL_TARGET_RES_CACHE
-#define SDL_TARGET_RES_CACHE            256 /* 8 GB: 256 imagenes ~ 33 MB de texturas */
+#ifndef SDL_TARGET_VIEW_X
+#define SDL_TARGET_VIEW_X               0
 #endif
+#ifndef SDL_TARGET_VIEW_Y
+#define SDL_TARGET_VIEW_Y               0
+#endif
+#ifndef SDL_TARGET_VIEW_W
+#define SDL_TARGET_VIEW_W               1920
+#endif
+#ifndef SDL_TARGET_VIEW_H
+#define SDL_TARGET_VIEW_H               1080
+#endif
+#ifndef SDL_TARGET_RES_CACHE
+#define SDL_TARGET_RES_CACHE            40
+#endif
+#ifndef SDL_TARGET_RES_BYTES
+#define SDL_TARGET_RES_BYTES            (256u * 1024u * 1024u) /* Caben 32 fondos RGBA8888 de 1920x1080. */
+#endif
+#define SDL_TARGET_HD_PORT              1
+/* Datos del FPKG en /app0/data (solo lectura) o de desarrollo en /data/snoot (FTP, shadPS4).
+ * Se sondean en cd_init como la PSP Go (ms0:/ef0:): primero el paquete, luego desarrollo.
+ * Las partidas quedan siempre en SDL_TARGET_SAVE_DIR, nunca en el paquete (save.c no usa
+ * FIND_GAME_BASE en PS4: no se define aqui a proposito). */
+#include <stdio.h>
+/* Recibe el directorio del candidato y decide si vale; el nombre del centinela (FONT.BIN) lo añade el callback,
+ * no esta funcion: si ambos lo añaden la sonda monta "<cand>/FONT.BIN/FONT.BIN" y nunca encuentra los datos
+ * del FPKG (T-1010). */
+typedef int (*Ps4DataDirExists)(const char *path);
+static inline int ps4_find_data_dir_with(char *out, int n, Ps4DataDirExists data_exists)
+{
+	static const char *const candidates[] = {"/app0/data", SDL_TARGET_DATA_DIR};
+	int i, written;
+
+	if (!out || n <= 0 || !data_exists)
+		return 0;
+	for (i = 0; i < (int)(sizeof(candidates) / sizeof(candidates[0])); i++) {
+		if (!data_exists(candidates[i]))
+			continue;
+		written = snprintf(out, (size_t)n, "%s", candidates[i]);
+		if (written < 0 || written >= n)
+			continue;
+		return 1;
+	}
+	out[0] = 0;
+	return 0;
+}
 
 /* PS3 (PSL1GHT) */
 #elif defined(__PSL1GHT__)
@@ -345,17 +406,64 @@ static inline void vita_set_main_ready(void)
 /* SDL 2.0.13 del port PSL1GHT no tiene SDL_RenderGeometry (llego en 2.0.18): fallback a SDL_RenderFillRect. */
 #define SDL_TARGET_HAS_RENDER_GEOMETRY  0
 #define SDL_TARGET_MKDIR_WITH_MODE      1
-#define SDL_TARGET_VIEW_X               480
-#define SDL_TARGET_VIEW_Y               240
-#define SDL_TARGET_VIEW_W               320
-#define SDL_TARGET_VIEW_H               240
+#define SDL_TARGET_VIEW_X               0
+#define SDL_TARGET_VIEW_Y               0
+#define SDL_TARGET_VIEW_W               1280
+#define SDL_TARGET_VIEW_H               720
 #ifndef SDL_TARGET_RES_CACHE
-#define SDL_TARGET_RES_CACHE            64 /* 256 MB: 64 imagenes ~ 8 MB de texturas */
+#define SDL_TARGET_RES_CACHE            64 /* 64 entradas; SDL_TARGET_RES_BYTES acota el pool RSX */
 #endif
+#ifndef SDL_TARGET_RES_BYTES
+#define SDL_TARGET_RES_BYTES            (80u * 1024u * 1024u)
+#endif
+#ifndef SDL_TARGET_RES_SOFT_BYTES
+#define SDL_TARGET_RES_SOFT_BYTES       1
+#endif
+#define SDL_TARGET_HD_PORT              1
+
+/* PS5 (ps5-payload-sdk / Prospero) */
+#elif defined(__PROSPERO__)
+#define SDL_TARGET_PCM_STEREO           1
+#define SDL_TARGET_DATA_DIR             "/data/snoot"
+#define SDL_TARGET_SAVE_DIR             "/data/snoot/save"
+#define SDL_TARGET_WINDOW_W             1920
+#define SDL_TARGET_WINDOW_H             1080
+#define SDL_TARGET_MANUAL_SCALE         1
+#define SDL_TARGET_USE_LOGICAL_SIZE     0
+#define SDL_TARGET_INIT_FLAGS           (SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO)
+#define SDL_TARGET_SET_MAIN_READY       1
+/* Unico renderer del fork: software (SDL_render.c:93-129). ACCELERATED no casa con ningun driver. */
+#define SDL_TARGET_RENDERER_FLAGS       SDL_RENDERER_SOFTWARE
+#define SDL_TARGET_HAS_GAME_CONTROLLER  0
+#define SDL_TARGET_HAS_JOYSTICK         1
+#define SDL_TARGET_FLUSH_STDOUT_ENABLED 1
+#define SDL_TARGET_PSP_MODULE_INFO      0
+#define SDL_TARGET_NEEDS_FAT_INIT       0
+#define SDL_TARGET_HAS_RENDER_GEOMETRY  1
+#define SDL_TARGET_MKDIR_WITH_MODE      1
+#ifndef SDL_TARGET_VIEW_X
+#define SDL_TARGET_VIEW_X               0
+#endif
+#ifndef SDL_TARGET_VIEW_Y
+#define SDL_TARGET_VIEW_Y               0
+#endif
+#ifndef SDL_TARGET_VIEW_W
+#define SDL_TARGET_VIEW_W               1920
+#endif
+#ifndef SDL_TARGET_VIEW_H
+#define SDL_TARGET_VIEW_H               1080
+#endif
+#ifndef SDL_TARGET_RES_CACHE
+#define SDL_TARGET_RES_CACHE            40
+#endif
+#ifndef SDL_TARGET_RES_BYTES
+#define SDL_TARGET_RES_BYTES            (256u * 1024u * 1024u) /* punto de partida = PS4; sin medir en hardware */
+#endif
+#define SDL_TARGET_HD_PORT              1
 
 #else
 #error                                                                                                                 \
-    "Consola SDL no soportada: define __PSP__, _EE, __vita__, __3DS__, __WII__, NXDK, __SWITCH__, __ORBIS__ o __PSL1GHT__"
+    "Consola SDL no soportada: define __PSP__, _EE, __vita__, __3DS__, __WII__, NXDK, __SWITCH__, __ORBIS__, __PSL1GHT__ o __PROSPERO__"
 #endif
 
 /* Unidad de almacenamiento elegida al arrancar: solo PSP la sondea (la PSP Go tiene sus datos en ef0:).
@@ -387,12 +495,8 @@ static inline void vita_set_main_ready(void)
 #if defined(_EE)
 /* El audio de SDL2 en PS2 carga libsd.irx y audsrv.irx por SIF (init_audio_driver de ps2_drivers): sin
  * SifInitRpc(0) y los parches SBV la RPC se queda esperando al IOP para siempre. */
-#define SDL_TARGET_PREPARE_IOP()                                                                                       \
-	do {                                                                                                           \
-		SifInitRpc(0);                                                                                         \
-		sbv_patch_enable_lmb();                                                                                \
-		sbv_patch_disable_prefix_check();                                                                      \
-	} while (0)
+void ps2_boot(void); /* cd.c: ademas resuelve de donde se leen los datos (host:, USB o disco) */
+#define SDL_TARGET_PREPARE_IOP() ps2_boot()
 /* El ELF termina con exit(0) pero PCSX2 no se cierra: tools/ctl/ps2.py ve esta marca en el log y lo cierra. */
 #define SDL_TARGET_QUIT_MARKER()                                                                                       \
 	do {                                                                                                           \

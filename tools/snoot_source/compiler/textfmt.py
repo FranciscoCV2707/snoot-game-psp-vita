@@ -60,7 +60,7 @@ def convert(text):
 
 
 def make_measure(font_path, size):
-    """Usa los mismos avances enteros del atlas que dibuja el runtime Vita."""
+    """Usa los mismos avances enteros del atlas que dibuja el runtime PSP."""
     from functools import cache
     from PIL import ImageFont
     font = ImageFont.truetype(str(font_path), size)

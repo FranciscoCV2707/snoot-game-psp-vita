@@ -1,7 +1,7 @@
 #pragma once
 #include "text.h"
 
-#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
+#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU) || defined(VN_PS2_NATIVE_MENU)
 #define VN_NATIVE_SNOOT_MENU 1
 #endif
 

@@ -1,6 +1,13 @@
 #ifndef UI_TEXT_H
 #define UI_TEXT_H
 
+/* Puerta HD para textos nuevos (misma condición que VN_HD_PORT en main.c: la ve text.c, que no incluye main.c). */
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || (defined(SCREEN_W) && SCREEN_W >= 1280)
+#define VN_HD_TEXT 1
+#else
+#define VN_HD_TEXT 0
+#endif
+
 /* Textos de la interfaz. Cada juego trae su tabla en games/<juego>/text.c (en su idioma y con sus nombres);
  * games/default/text.c es la tabla general en español. */
 enum {
@@ -8,6 +15,15 @@ enum {
 	T_PAUSE, T_PAUSE_RESUME, T_PAUSE_SKIP, T_PAUSE_SAVE, T_PAUSE_LOAD, T_PAUSE_OPTIONS, T_PAUSE_QUIT,
 	T_NO_CARD, T_CARD_FULL, T_CARD_WRITE_FAILED, T_NO_SAVES, T_EXTRAS_LOCKED,
 	T_CONFIRM_QUIT, T_CONFIRM_OVERWRITE, T_YES, T_NO,
+#if VN_HD_TEXT
+	T_CONFIRM_LOAD, T_CONFIRM_DELETE, T_DELETED,
+	T_GALLERY_TAB_CG, T_GALLERY_TAB_ANIM, T_GALLERY_TAB_LEWD, T_GALLERY_TAB_FULL, T_GALLERY_TAB_BG,
+	T_GALLERY_TAB_RETURN,
+	T_HELP_TITLE, T_HELP_ADVANCE, T_HELP_NAVIGATE, T_HELP_PAUSE, T_HELP_SKIP, T_HELP_BACK, T_HELP_DELETE,
+	T_HELP_PAGE,
+	T_SKIP_TEXT,
+	T_STYLE_MENU, T_STYLE_ORIGINAL, T_STYLE_EPILOGUE,
+#endif
 	T_SAVING, T_SAVING_PROGRESS, T_SAVING_OPTIONS, T_SAVED,
 	T_SAVE_TITLE, T_LOAD_TITLE, T_SLOT_FORMAT, T_SLOT_EMPTY_FORMAT, T_SLOTS_HELP,
 	T_OPTIONS, T_MUSIC, T_SFX, T_BACK, T_OPTIONS_HELP, T_CIRCLE_BACK, T_CROSS_CONTINUE, T_EXTRAS_TITLE,

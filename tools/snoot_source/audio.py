@@ -1,4 +1,4 @@
-"""Audio Vita convertido desde los recursos del juego original."""
+"""Audio PSP desde los OGG/WAV originales: estéreo completo y sin XA/SPU."""
 import hashlib
 import json
 import re
@@ -20,8 +20,10 @@ def _duration(path: Path) -> float:
     return float(result.stdout.strip())
 
 
-def _uses_pcm(entry: dict, paths: list[Path]) -> bool:
+def _uses_pcm(entry: dict, paths: list[Path], profile_name: str = "psp") -> bool:
     source_names = entry.get("mix", [entry["path"]])
+    if profile_name == "ps2":
+        return not any(path.startswith("audio/OST/") for path in source_names)
     short_effect = all(path.startswith(("audio/effects/", "audio/ui/")) for path in source_names)
     return short_effect and max(_duration(path) for path in paths) <= 10.0
 
@@ -33,11 +35,12 @@ def convert(task) -> dict:
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(path)
-    pcm = _uses_pcm(entry, paths)
+    pcm = _uses_pcm(entry, paths, profile_name)
     suffix = "PCM" if pcm else "OGG"
     target = Path(output) / f"A{ident:04d}.{suffix}"
     source_hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
-    profile_key = (f"{profile_name}-{profile['audio_rate']}-mono-s16le" if pcm else
+    mix = "stereo" if profile["audio_channels"] == 2 else "mono"
+    profile_key = (f"{profile_name}-{profile['audio_rate']}-{mix}-s16le" if pcm else
                    f"{profile_name}-{profile['music_rate']}-stereo-q{profile['music_quality']}")
     if (previous and previous.get("profile") == profile_key and target.exists()
             and previous["source"] == entry["path"] and previous["source_sha256"] == source_hashes
@@ -52,7 +55,8 @@ def convert(task) -> dict:
             command += ["-i", str(path)]
         if len(paths) > 1:
             command += ["-filter_complex", f"amix=inputs={len(paths)}:normalize=0"]
-        command += ["-ar", str(profile["audio_rate"]), "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", str(target)]
+        command += ["-ar", str(profile["audio_rate"]), "-ac", str(profile["audio_channels"]),
+                      "-c:a", "pcm_s16le", "-f", "s16le", str(target)]
         subprocess.run(command, check=True, capture_output=True)
     else:
         probe = json.loads(subprocess.run([
@@ -78,8 +82,8 @@ def convert(task) -> dict:
             "sha256": hashlib.sha256(target.read_bytes()).hexdigest(), "bytes": target.stat().st_size}
 
 
-def build(meta: dict, output: Path, profile_name: str = "vita") -> list[dict]:
-    if profile_name != "vita":
+def build(meta: dict, output: Path, profile_name: str = "psp") -> list[dict]:
+    if profile_name not in {"psp", "ps2", "vita", "ps3", "ps4", "ps5"}:
         raise ValueError(f"perfil de audio fuente no soportado: {profile_name}")
     manifest = output / "AUDIO_SOURCE.json"
     previous = {entry["id"]: entry for entry in json.loads(manifest.read_text(encoding="utf-8"))} if manifest.exists() else {}

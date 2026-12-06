@@ -1,4 +1,4 @@
-"""Compone las páginas del menú Vita con el arte y la traducción del juego original."""
+"""Compone el menú portátil desde el arte y la traducción del juego original, sin datos de PS1."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
-SIZES = {"vita": (960, 544)}
+SIZES = {"psp": (480, 272), "ps2": (640, 448), "vita": (960, 544), "ps3": (1280, 720)}
 HEADER = "<4sBBHHHHHH4BH"
 MAIN = ("Start", "Continue", "Bonus Chapters", "Gallery", "Options")
 
@@ -39,7 +39,7 @@ def encode(image: Image.Image) -> bytes:
     field = matrix[np.arange(h)[:, None] % 4, np.arange(w)[None, :] % 4] - 8
     rgb = np.clip(rgb + field[:, :, None] // 2, 0, 255).astype(np.uint16)
     # IMG1 guarda RGB565 canónico; img_upload_true convierte a BGR565 solo
-    # cuando sube la textura al renderer Vita.
+    # cuando sube la textura al renderer PSP.
     pixels = ((rgb[:, :, 0] >> 3) << 11) | ((rgb[:, :, 1] >> 2) << 5) | (rgb[:, :, 2] >> 3)
     raw = pixels.astype("<u2").tobytes()
     # Un bloque LZ4 de literales evita añadir una dependencia de build. Una sola
@@ -50,20 +50,35 @@ def encode(image: Image.Image) -> bytes:
     return header + struct.pack("<II", len(raw), len(packed)) + packed
 
 
-def build(game: Path, output: Path, preview: Path, profile: str = "vita") -> dict:
+def build(game: Path, output: Path, preview: Path, profile: str = "psp") -> dict:
     game = game.resolve()
     if profile not in SIZES:
         raise ValueError(f"perfil de menú no soportado: {profile}")
     size = SIZES[profile]
     scale = size[0] / 480
+    content_size = (size[0], round(size[0] * 9 / 16))
+    content_y = 0
 
     def px(value: int) -> int:
         return round(value * scale)
+
+    def py(value: int) -> int:
+        return content_y + px(value)
+
+    def cover(image: Image.Image) -> Image.Image:
+        image = image.convert("RGBA")
+        factor = max(size[0] / image.width, size[1] / image.height)
+        target = (round(image.width * factor), round(image.height * factor))
+        image = image.resize(target, Image.Resampling.LANCZOS)
+        left = (image.width - size[0]) // 2
+        top = (image.height - size[1]) // 2
+        return image.crop((left, top, left + size[0], top + size[1]))
 
     output.mkdir(parents=True, exist_ok=True)
     preview.mkdir(parents=True, exist_ok=True)
     used = [game / p for p in (
         "gui/main_menu.png", "gui/overlay/main_menu.png", "gui/snootgame.png",
+        "gui/game_menu.png",
         "gui/button/menubuttons/template_idle.png",
         "gui/button/menubuttons/template_idle_epilogue.png", "images/cgs/big ending.webp",
         "gui/fonts/FallingSky.otf", "tl/es/screens.rpy", "gui.rpy",
@@ -84,20 +99,22 @@ def build(game: Path, output: Path, preview: Path, profile: str = "vita") -> dic
 
     def background(path: Path) -> Image.Image:
         image = Image.open(path).convert("RGBA")
-        content_size = (size[0], round(size[0] * 9 / 16))
-        image = image.resize(content_size, Image.Resampling.LANCZOS)
+        fitted = image.resize(content_size, Image.Resampling.LANCZOS)
+        if profile == "ps2":
+            # Llena 4:3 recortando los lados, sin deformar el arte original.
+            return cover(image)
         canvas = Image.new("RGBA", size)
-        canvas.alpha_composite(image, (0, (size[1] - content_size[1]) // 2))
+        canvas.alpha_composite(fitted, (0, content_y))
         return canvas
 
     base = background(game / "gui/main_menu.png")
     main_overlay = Image.open(game / "gui/overlay/main_menu.png").convert("RGBA")
-    main_overlay = main_overlay.resize(base.size, Image.Resampling.LANCZOS)
+    main_overlay = cover(main_overlay) if profile == "ps2" else main_overlay.resize(base.size, Image.Resampling.LANCZOS)
     main_menu = base.copy()
-    main_menu.alpha_composite(main_overlay)
+    main_menu.alpha_composite(main_overlay, (0, content_y))
     logo = Image.open(game / "gui/snootgame.png").convert("RGBA")
     logo.thumbnail((px(137), px(62)), Image.Resampling.LANCZOS)
-    logo_pos = (px(331) + (px(143) - logo.width) // 2, px(8))
+    logo_pos = (px(331) + (px(143) - logo.width) // 2, py(8))
     base.alpha_composite(logo, logo_pos)
     main_menu.alpha_composite(logo, logo_pos)
     button = Image.open(game / "gui/button/menubuttons/template_idle.png").convert("RGBA")
@@ -118,7 +135,7 @@ def build(game: Path, output: Path, preview: Path, profile: str = "vita") -> dic
                 template: Image.Image = button) -> Image.Image:
         frame = background.copy()
         draw = ImageDraw.Draw(frame)
-        top = px(82)
+        top = py(82)
         for row, key in enumerate(labels):
             y = top + row * px(33)
             frame.alpha_composite(template, (px(340), y))
@@ -147,11 +164,13 @@ def build(game: Path, output: Path, preview: Path, profile: str = "vita") -> dic
     for row in range(len(MAIN)):
         emit(f"MENU{row}", buttons(MAIN, row))
         emit(f"MENU{row}E", buttons(MAIN, row, epilogue_base, epilogue_button))
+    if profile == "ps2":
+        emit("SYSTEM_MENU", cover(Image.open(game / "gui/game_menu.png")))
     # Opciones usa controles vivos del motor sobre el mismo arte del original.
     frame = base.copy()
     panel = Image.new("RGBA", size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(panel)
-    draw.rounded_rectangle((px(28), px(8), px(310), px(264)), radius=px(8), fill=(0, 0, 0, 220))
+    draw.rounded_rectangle((px(28), py(8), px(310), py(264)), radius=px(8), fill=(0, 0, 0, 220))
     frame = Image.alpha_composite(frame, panel)
     emit("OPTIONS", frame)
     manifest = {
@@ -172,11 +191,11 @@ def build(game: Path, output: Path, preview: Path, profile: str = "vita") -> dic
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, default=Path(r"E:/snoot/snootgame/game"))
-    parser.add_argument("--output", type=Path, default=ROOT / "build/vita-source/DATA")
-    parser.add_argument("--preview", type=Path, default=ROOT / "build/vita-source/menu-preview")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/psp-data/DATA")
+    parser.add_argument("--preview", type=Path, default=ROOT / "build/psp-menu-preview")
     args = parser.parse_args()
     result = build(args.game, args.output, args.preview)
-    print(f"Menú Vita: {len(result['files'])} páginas, español, arte original; {args.preview}")
+    print(f"Menú PSP: {len(result['files'])} páginas, español, arte original; {args.preview}")
 
 
 if __name__ == "__main__":

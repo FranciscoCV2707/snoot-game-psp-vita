@@ -13,7 +13,7 @@ from tools.snoot_source.compiler import rpy_parser as rp
 from tools.snoot_source.compiler import textfmt
 from tools.snoot_source.compiler.opcodes import FLAG_FLIP, OP_CODE, POS_KEEP, POS_NONE, Z_KEEP
 
-# Perfil Vita definido en config.py.
+# Perfil PSP definido en config.py.
 
 
 MUSIC_CHANNELS = {"music": 0, "music1": 0, "music2": 0}
@@ -116,6 +116,78 @@ class Registry:
             self.images[iid]["names"].append(name)
         return iid, flip
 
+    # Chat HD como el original (T-1109): escala 0.8 del viewport, giro 12.5 e
+    # inclinacion/posicion dentro de la pantalla del movil (mascara). Ajuste fino
+    # contra capturas del original (build/t1103): signo, PX y PY.
+    TEXTSCROLL_HD_ZOOM = 0.8
+    TEXTSCROLL_HD_ROTATE = 12.5
+    TEXTSCROLL_HD_PX = -2110
+    TEXTSCROLL_HD_PY = -48
+
+    def textscroll_pages_hd(self, width, height):
+        """Chat en HD: columna inclinada como el original + movil encima (mascara).
+
+        Las tiras llevan el mismo nombre ("ui textscroll N") y el movil queda justo
+        despues (first+count); el motor HD lo dibuja encima. Sin mover el movil no
+        cambia nada para psp/vita/ps2 (no se emite).
+        """
+        import math
+        zoom = self.TEXTSCROLL_HD_ZOOM
+        col_w, col_h = int(round(width * zoom)), int(round(height * zoom))
+        btn_x = int(round((width - 284) * 0.53 * zoom))
+        btn_y = int(round((65 + 107 / 2) * zoom))
+        column = {"op": "composite", "size": [col_w, col_h], "viewport": [0, 0, col_w, col_h], "layers": [
+            {"pos": [0, 0], "src": {"op": "solid", "color": "#fff"}},
+            {"pos": [0, 0], "src": {"op": "effect", "effect": "im.FactorScale",
+                                    "src": {"op": "file", "path": "images/other/texts.webp"},
+                                    "args": [zoom], "kwargs": {}}},
+            {"pos": [btn_x, btn_y], "src": {"op": "effect", "effect": "im.FactorScale", "src": {
+                "op": "composite", "size": [284, 107], "layers": [
+                    {"pos": [0, 0], "src": {"op": "file", "path": "images/other/fangbuttonidle base.webp"}},
+                    {"pos": [0, 0], "src": {"op": "file", "path": "images/other/fangbutton text.webp"}},
+                ]}, "args": [zoom], "kwargs": {}}},
+        ]}
+        side = int(math.hypot(col_w, col_h))
+        tilted = {"op": "stack", "layers": [
+            {"pos": [0, 0], "src": {"op": "composite", "size": [side, side],
+                                    "viewport": [0, 0, side, side], "layers": []}},
+            {"pos": [0, 0], "src": column, "rotate": self.TEXTSCROLL_HD_ROTATE},
+        ]}
+        page_h = int(atl_module.SCREEN_H)
+        page_w = int(atl_module.SCREEN_W)
+        # PX constante en todas las paginas: los tramos reconstruyen la columna sin saltos
+        # en la costura (strips.c dibuja las dos tiras visibles con el mismo dx). El valor lleva
+        # +490 sobre el ancla de arriba (-2600, pastilla a 640 sim 0.984): sin ese margen el tramo
+        # de abajo quedaba a la izquierda de x=0 (recortado al hornear: ningun dx lo recupera) y
+        # el movil mostraba blanco (T-1113). El motor compensa esos 490 en el dx (neto cero arriba).
+        count = (self.TEXTSCROLL_HD_PY + side + page_h - 1) // page_h
+        ids = []
+        for k in range(count):
+            recipe = {"op": "composite", "size": [page_w, page_h],
+                      "viewport": [0, 0, page_w, page_h], "layers": [
+                          {"pos": [0, 0], "src": {"op": "solid", "color": "#fff"}},
+                          {"pos": [self.TEXTSCROLL_HD_PX, self.TEXTSCROLL_HD_PY - k * page_h],
+                           "src": tilted},
+                      ]}
+            sig = repr(recipe)
+            if sig not in self._image_ids:
+                self._image_ids[sig] = len(self.images)
+                self.images.append({"recipe": recipe, "names": [f"ui textscroll {k}"]})
+            ids.append(self._image_ids[sig])
+            self.mark_full(ids[-1])
+        phone = {"op": "composite", "size": [page_w, page_h],
+                 "viewport": [0, 0, page_w, page_h], "layers": [
+                     {"pos": [0, 0], "src": {"op": "file", "path": "images/other/fang phone base.webp"}},
+                     {"pos": [0, 0], "src": {"op": "file", "path": "images/other/fang phone text.webp"}},
+                 ]}
+        sig = repr(phone)
+        if sig not in self._image_ids:
+            self._image_ids[sig] = len(self.images)
+            self.images.append({"recipe": phone, "names": ["ui textscroll-phone"]})
+        ids.append(self._image_ids[sig])
+        self.mark_full(ids[-1])
+        return ids
+
     def textscroll_pages(self):
         """Chat de `call screen textscroll` (capitulo 4): la imagen larga `texts` en tiras de pantalla completa,
         legibles (0.4x del original) sobre fondo blanco. Devuelve los ids consecutivos de las tiras."""
@@ -123,6 +195,8 @@ class Registry:
         from tools.snoot_source.render import find_file
         with Image.open(find_file("images/other/texts.webp")) as im:
             width, height = im.size
+        if PROFILE.name in ("ps3", "ps4", "ps5"):
+            return self.textscroll_pages_hd(width, height)
         zoom = atl_module.SCREEN_W / width * TEXTSCROLL_SCALE
         output_scale = PROFILE.view[0] / atl_module.SCREEN_W
         rows = int(PROFILE.view[1] / (zoom * output_scale))       # cada tira ocupa exactamente una vista tras convertir
@@ -147,7 +221,10 @@ class Registry:
                     },
                 })
             recipe = {"op": "effect", "effect": "Transform", "args": [], "kwargs": {"zoom": zoom}, "src": {
-                "op": "composite", "size": [width, rows], "layers": layers}}
+                "op": "composite", "size": [width, rows],
+                # Ventana visible de la tira (viewport de Ren'Py): el lienzo puede crecer por la
+                # unión HD, pero lo que se ve y exporta es esta caja (T-1011).
+                "viewport": [0, 0, width, rows], "layers": layers}}
             sig = repr(recipe)
             if sig not in self._image_ids:
                 self._image_ids[sig] = len(self.images)
@@ -354,7 +431,7 @@ class Lowerer:
                 out.append(inst)
                 # `camera_shot` ya hornea zoom y desplazamiento en una imagen de pantalla completa.
                 # Ren'Py transforma las capas antes de dibujarlas; dejar la CAMERA activa aquí vuelve
-                # a transformar la composición en Vita y produce un segundo zoom sobre la imagen final.
+                # a transformar la composición en PSP y produce un segundo zoom sobre la imagen final.
                 out.append(Inst("CAMERA", {"zoom": 256, "tx": 0, "ty": 0, "time": 0, "curve": 0},
                                 inst.line, inst.file))
                 continue

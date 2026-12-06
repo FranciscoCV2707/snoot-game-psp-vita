@@ -1,7 +1,11 @@
+#ifndef __PSL1GHT__
 #include "video.h"
 
 #include "sdl_target.h"
 #include <stdlib.h>
+#if defined(_EE)
+#include <malloc.h>
+#endif
 #include <string.h>
 #if defined(__PSP__)
 #include <psppower.h> /* scePowerTick / PSP_POWER_TICK_ALL, definidos por el SDK de pspdev */
@@ -28,6 +32,8 @@ typedef struct {
 	SDL_Rect src;
 	double angle;
 	int flip;
+	int clipped; /* dibujo re-emitido de una capa de escena: se recorta a la vista aunque vaya por LAYER_FX */
+	int fade;    /* se mezcla por su alfa aunque el dibujo original fuera opaco (disolvencia por re-emision) */
 } Draw;
 static SDL_Window *window;
 static SDL_Renderer *renderer;
@@ -46,35 +52,98 @@ static uint8_t *last_pixels;
  * escenas de Snoot (fondo + hasta 16 sprites + caja + el texto por glifo) se queda muy por debajo del tope; si alguna
  * vez se recorta, snap_dropped lo cuenta y se ve con VN_TRACE. */
 #define SNAP_MAX 1024
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+/* Cuadros que aguanta una copia sin renovarse ante transiciones encadenadas (T-851): bastante para cubrir el
+ * auto-avance (las transiciones se pisan a 1-5 cuadros), poco para no arrastrar una escena vieja si el juego se
+ * queda parado a mitad de una cadena. */
+#define SNAP_KEEP 10
+#endif
 static Draw snap_draws[SNAP_MAX];
-static int snap_count, snap_frozen, snap_replay, snap_dropped;
+static int snap_count, snap_frozen, snap_replay, snap_dropped, snap_clipped;
+/* T-1143: en PSP y Vita la lista guardada se pinta una vez en una textura destino al empezar la transicion.
+ * Asi el disolvimento cruza dos cuadros completos, como Ren'Py, y ningun personaje deja ver el fondo. Si la consola
+ * no tiene texturas destino (o falta memoria), se queda el cruce dibujo a dibujo de dissolve_merge_draws.
+ * Not on PS2: its SDL renderer accepts SDL_SetRenderTarget but never draws into the texture, so the crossfade showed
+ * whatever stale VRAM the texture got (the menu, tiled and miscolored). PS2 keeps the per-draw merge. */
+#if defined(__PSP__) || defined(__vita__)
+#define SNAP_BAKE 1
+#endif
+#ifdef SNAP_BAKE
+static SDL_Texture *snap_target;
+static int snap_target_failed;
+#endif
+static int snap_baked;
+static void render_list(Draw *list, int count, int clipped);
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+static int snapshot_valid;
+/* 1 desde que la copia se emite en un cuadro hasta que se suelta; con la edad en snap_birth. */
+static int snap_live, snap_birth;
+#endif
 extern int texture_slot_live(int slot, SDL_Texture *t);   /* img.c: la textura de un draw guardado sigue viva? */
 extern void res_snapshot_pin(int texture_slot, int pinned);
 static int shot_requested, shot_number;
 static int output_w = SCREEN_W, output_h = SCREEN_H;
 void sdl_snapshot_to(const char *path);
 
-/* PS1 usa 128 como tinte neutro (1.0); SDL usa 255. La GPU de PS1 hace texel * tinte/128,
- * SDL hace texel * mod/255. Para aclarar por encima de 1.0 (tinte >128) SDL no puede
- * pasar de 255 con ColorMod, asi que se recorta. En Snoot Wani ningun SHOW/anim usa
- * valores >128 (grep de las claves ANIM en los VNB de build/ctl/snoot-ps1-data da max 128),
- * por eso recortar es correcto; si apareciera un brillo >1.0 habria que hacer una
- * segunda pasada aditiva con SDL_BLENDMODE_ADD. */
+/* PS1 usa 128 como tinte neutro. SDL de escritorio usa 255, pero el renderer SDL2/gsKit de PS2
+ * pasa el tinte directamente a RGBAQ del GS, cuya modulacion tambien divide entre 128. */
 static int ps1_to_sdl(int v)
 {
 	if (v <= 0)
 		return 0;
 	if (v >= 255)
 		return 255;
+#if defined(_EE)
+	return v;
+#else
 	{
 		int s = v * 255 / 128;
 		return s > 255 ? 255 : s;
 	}
+#endif
 }
 
+/* SDL expresa la opacidad en 0..255; el GS usa 0..128 (128 = opaco). */
+static Uint8 texture_alpha(int alpha)
+{
+	if (alpha <= 0)
+		return 0;
+#if defined(_EE)
+	if (alpha >= 256)
+		return 128;
+	return (Uint8)((alpha + 1) / 2);
+#else
+	return (Uint8)(alpha > 255 ? 255 : alpha);
+#endif
+}
+
+#if defined(_EE)
+/* Los datos van a 640x360 (16:9 con pixel cuadrado), pero las 448 lineas de la PS2 llenan una tele 4:3: el pixel
+ * sale un 7 % mas alto que ancho. Los cuadros con escena se comprimen a 336 lineas (640x336 en 4:3 = 16:9 exacto)
+ * alrededor del centro; los menus a pantalla completa (640x448) no se tocan. */
+#ifndef PS2_BAND_H
+#define PS2_BAND_H 336
+#endif
+static int ps2_squash;
+/* main.c llama a video_unclip() al acabar de dibujar y antes de video_flip(), asi que al volcar el cuadro `clip`
+ * ya vale 0. En PS2, la unica consola SDL con bandas (VIEW_Y > 0), se recuerda que el cuadro tuvo escena. */
+static int frame_had_scene;
+/* Con filtro lineal el GS muestrea en el borde del texel: sin este medio pixel la imagen sale borrosa y los bordes
+ * de cada textura arrastran lo que haya al lado en la VRAM. */
+#ifndef PS2_HALF
+#define PS2_HALF 0.5f
+#endif
+#endif
 /* Mapeo de coordenadas del motor (320x240) a la ventana de la consola. */
 static void map_pos(int *mx, int *my, int x, int y)
 {
+#if defined(_EE)
+	if (ps2_squash) {
+		*mx = x;
+		*my = (y * PS2_BAND_H + SCREEN_H / 2 * (VIEW_H - PS2_BAND_H) + VIEW_H * 1024) / VIEW_H - 1024;
+		return;
+	}
+#endif
 #if SDL_TARGET_MANUAL_SCALE
 	*mx = SDL_TARGET_VIEW_X + x * SDL_TARGET_VIEW_W / SCREEN_W;
 	*my = SDL_TARGET_VIEW_Y + y * SDL_TARGET_VIEW_H / SCREEN_H;
@@ -106,6 +175,15 @@ static SDL_Rect clip_applied;
 static int clip_applied_valid;
 static void apply_clip(const SDL_Rect *c)
 {
+#if defined(_EE)
+	/* El scissor del renderer gsKit de SDL2 no sigue el orden de los dibujos: una vez puesto el de la escena,
+	 * recorta el cuadro entero (menus a pantalla completa incluidos). En PS2 no se usa: video_flip tapa las dos
+	 * bandas con negro al terminar las capas de escena (video_ps2_bars). */
+	(void)c;
+	(void)clip_applied;
+	(void)clip_applied_valid;
+	return;
+#endif
 	if (c) {
 		if (clip_applied_valid && clip_applied.x == c->x && clip_applied.y == c->y && clip_applied.w == c->w &&
 		    clip_applied.h == c->h)
@@ -286,6 +364,96 @@ static int capture_pixels(int for_shot)
 	}
 	return 0;
 }
+
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+/* Miniaturas de ranuras HD (T-1017): al entrar en pausa el framebuffer aún muestra el juego (el menú se dibuja en
+ * este mismo cuadro, después). Se recorta el centro con la proporción de la tarjeta y se reduce a su tamaño en
+ * RGB565; el fichero por ranura lo escribe save_thumb_write. Sin memoria permanente: el búfer vive entre la pausa
+ * y la vuelta al juego (lo suelta la salida de menús, D25). */
+static uint8_t *thumb_keep;
+static int thumb_keep_w, thumb_keep_h;
+
+void video_thumb_drop(void)
+{
+	free(thumb_keep);
+	thumb_keep = 0;
+	thumb_keep_w = thumb_keep_h = 0;
+}
+
+int video_thumb_grab(int tw, int th)
+{
+	int crop_w, crop_h, x0, y0, tx, ty;
+	uint8_t *keep;
+
+	video_thumb_drop();
+	if (tw < 16 || th < 16 || tw > 512 || th > 512 || (tw & 1))
+		return 0;
+	/* Como en el paso shot de video_flip: ejecutar lo dibujado antes de leer, si no sale el cuadro anterior
+	 * sin presentar (en el banco de pruebas, negro). */
+	if (!renderer || !last_pixels)
+		return 0;
+	SDL_RenderFlush(renderer);
+	if (!capture_pixels(0))
+		return 0;
+	/* Recorte centrado con la proporción de la tarjeta (IMG1 pide ancho par). */
+	if (SCREEN_H * tw <= SCREEN_W * th) {
+		crop_w = SCREEN_H * tw / th;
+		crop_h = SCREEN_H;
+	} else {
+		crop_w = SCREEN_W;
+		crop_h = SCREEN_W * th / tw;
+	}
+	crop_w &= ~1;
+	x0 = (SCREEN_W - crop_w) / 2;
+	y0 = (SCREEN_H - crop_h) / 2;
+	keep = malloc((size_t)tw * th * 2);
+	if (!keep)
+		return 0;
+	for (ty = 0; ty < th; ty++) {
+		int sy0 = y0 + ty * crop_h / th;
+		int sy1 = y0 + (ty + 1) * crop_h / th;
+
+		for (tx = 0; tx < tw; tx++) {
+			int sx0 = x0 + tx * crop_w / tw;
+			int sx1 = x0 + (tx + 1) * crop_w / tw;
+			int sx, sy, r = 0, g = 0, b = 0, n = 0;
+			unsigned v;
+
+			for (sy = sy0; sy < sy1; sy++)
+				for (sx = sx0; sx < sx1; sx++) {
+					uint8_t *pixel = last_pixels + ((size_t)sy * SCREEN_W + sx) * 4;
+
+					r += pixel[0];
+					g += pixel[1];
+					b += pixel[2];
+					n++;
+				}
+			if (!n)
+				continue;
+			r = r * 31 / (n * 255);
+			g = g * 63 / (n * 255);
+			b = b * 31 / (n * 255);
+			v = (unsigned)(r << 11) | (unsigned)(g << 5) | (unsigned)b;
+			keep[(ty * tw + tx) * 2] = (uint8_t)v;
+			keep[(ty * tw + tx) * 2 + 1] = (uint8_t)(v >> 8);
+		}
+	}
+	thumb_keep = keep;
+	thumb_keep_w = tw;
+	thumb_keep_h = th;
+	return 1;
+}
+
+const uint8_t *video_thumb_pixels(int *w, int *h)
+{
+	if (w)
+		*w = thumb_keep_w;
+	if (h)
+		*h = thumb_keep_h;
+	return thumb_keep;
+}
+#endif
+
 static void rect(int layer, int x, int y, int w, int h, int r, int g, int b, int blend)
 {
 	Draw d = {0};
@@ -306,6 +474,25 @@ void video_init(void)
 {
 	SDL_TARGET_PREPARE_IOP();
 	SDL_TARGET_CALL_SET_MAIN_READY();
+#if defined(_EE) && defined(VN_TRACE)
+	/* PCSX2 no hereda las variables de entorno del proceso host al ELF. Para que los escenarios `shot` del
+	 * Test Lab puedan guardar el framebuffer, se leen los nombres por hostfs y se fija el destino compartido. */
+	{
+		FILE *f;
+		char names[256];
+		SDL_setenv("VN_SHOT_DIR", "host:/disc", 1);
+		f = fopen("host:/disc/shot_names.txt", "r");
+		if (f) {
+			if (fgets(names, sizeof(names), f)) {
+				size_t n = strlen(names);
+				if (n && names[n - 1] == '\n')
+					names[n - 1] = 0;
+				SDL_setenv("VN_SHOT_NAMES", names, 1);
+			}
+			fclose(f);
+		}
+	}
+#endif
 #if defined(__PSP__)
 	sceKernelPowerLock(PSP_POWER_LOCK_DEFAULT, NULL); /* una sola vez: la consola no se suspende con el juego abierto */
 	scePowerSetClockFrequency(333, 333, 166);
@@ -370,10 +557,72 @@ void video_triangle_down(int l, int x, int y, int w, int h, int r, int g, int b)
 	d.alpha = 255;
 	add(d);
 }
+#ifdef SNAP_BAKE
+/* Pinta la lista guardada del cuadro anterior en snap_target. 0 si no se pudo (sin texturas destino, sin memoria o
+ * con una imagen de la copia ya fuera de la cache). */
+static int bake_snapshot(void)
+{
+	int i, w, h;
+
+	if (snap_target_failed || !snap_count)
+		return 0;
+	for (i = 0; i < snap_count; i++)
+		if (snap_draws[i].texture && snap_draws[i].type != 3 &&
+		    !texture_slot_live(snap_draws[i].slot, snap_draws[i].texture))
+			return 0;
+	if (!snap_target) {
+		if (!SDL_RenderTargetSupported(renderer) || SDL_GetRendererOutputSize(renderer, &w, &h) != 0) {
+			snap_target_failed = 1;
+			return 0;
+		}
+#if defined(__PSP__)
+		/* 16 bits: la mitad de VRAM que en 32 (la copia es opaca, el alfa no hace falta) */
+		snap_target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_BGR565, SDL_TEXTUREACCESS_TARGET, w, h);
+#endif
+		if (!snap_target)
+			snap_target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, w, h);
+		if (!snap_target) {
+			snap_target_failed = 1;
+			printf("video: sin textura destino para las transiciones (%s); se cruza dibujo a dibujo\n",
+			       SDL_GetError());
+			return 0;
+		}
+	}
+	if (SDL_SetRenderTarget(renderer, snap_target) != 0) {
+		snap_target_failed = 1;
+		return 0;
+	}
+	render_list(snap_draws, snap_count, snap_clipped);
+	apply_clip(NULL);
+	SDL_SetRenderTarget(renderer, NULL);
+	clip_applied_valid = 0;
+#ifdef VN_TRACE
+	{
+		static int told;
+		if (!told++) {
+			printf("video: transiciones con copia en textura destino (%d dibujos)\n", snap_count);
+			fflush(stdout);
+		}
+	}
+#endif
+	return 1;
+}
+#endif
+
 void video_snapshot(int x, int y)
 {
 	(void)x;
 	(void)y;
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+	/* Transicion encadenada: la copia anterior sigue viva (se emitio y no se solto). Capturar ahora guardaria
+	 * un cuadro a medio mezclar - a menudo mas oscuro que cualquiera de las dos escenas - y el disolvimento
+	 * siguiente parpadearia en negro. Se conserva la copia asentada si esta validada o es re-emision; a partir
+	 * de SNAP_KEEP cuadros la copia se considera vieja y se renueva. */
+	if (snap_live && frames - snap_birth < SNAP_KEEP && (snapshot_valid || snap_replay))
+		return;
+	snap_live = 0;
+	snapshot_valid = 0;
+#endif
 	if (!renderer || !last_pixels)
 		return;
 	if (!capture_pixels(0)) {
@@ -383,6 +632,9 @@ void video_snapshot(int x, int y)
 		if (snap_count) {
 			snap_replay = 1;
 			snap_frozen = 1;
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+			snap_birth = frames;
+#endif
 			/* scene_sync carga la escena nueva antes de pintar el snapshot. Fija las texturas viejas para que
 			 * la cache no las expulse y el fundido no deje huecos ni restos. */
 			{
@@ -392,6 +644,9 @@ void video_snapshot(int x, int y)
 					    texture_slot_live(snap_draws[i].slot, snap_draws[i].texture))
 						res_snapshot_pin(snap_draws[i].slot, 1);
 			}
+#ifdef SNAP_BAKE
+			snap_baked = bake_snapshot();
+#endif
 #ifdef VN_TRACE
 			/* Sonda de T-633 (temporal, quitar cuando el caso este cerrado): histograma de lo guardado, para saber si
 			 * la caja de la escena anterior esta o NO en la lista. Solo las cinco primeras veces: un snapshot por
@@ -427,7 +682,14 @@ void video_snapshot(int x, int y)
 	if (!snapshot)
 		snapshot =
 		    SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, SCREEN_W, SCREEN_H);
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+	if (snapshot && SDL_UpdateTexture(snapshot, NULL, last_pixels, SCREEN_W * 4) == 0) {
+		snapshot_valid = 1;
+		snap_birth = frames;
+	}
+#else
 	SDL_UpdateTexture(snapshot, NULL, last_pixels, SCREEN_W * 4);
+#endif
 }
 void video_release_snapshot(void)
 {
@@ -438,15 +700,139 @@ void video_release_snapshot(void)
 				res_snapshot_pin(snap_draws[i].slot, 0);
 	snap_replay = 0;
 	snap_frozen = 0;
+	snap_baked = 0;
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+	snapshot_valid = 0;
+	snap_live = 0;
+#endif
 }
+#if defined(_EE) || defined(__PSP__) || defined(__vita__)
+/* Disolvencia por reemision en PS2, PSP y Vita (sus renderers no permiten copiar la pantalla anterior). Re-emitir el
+ * cuadro anterior entero con alfa encima del nuevo dejaba ver el fondo a traves de los personajes en cada cambio de
+ * expresion (hasta un 25 %). Aqui se cruzan los dos cuadros dibujo a dibujo, cada uno en su capa:
+ *  - lo que esta igual en los dos (fondo, personajes que no cambian) se dibuja una vez, opaco;
+ *  - lo nuevo entra con alfa p; lo viejo que queda debajo de algo nuevo (otra expresion, otro fondo) sigue opaco y
+ *    lo nuevo lo tapa, aunque el nuevo caiga en otra capa (el viejo pasa a esa capa, detras); lo viejo sin relevo
+ *    (un personaje que sale) se va con alfa 1 - p. */
+static int dissolve_active, dissolve_old_alpha;
+
+static int same_draw(const Draw *a, const Draw *b)
+{
+	return a->type == b->type && a->texture == b->texture && a->x == b->x && a->y == b->y && a->w == b->w &&
+	       a->h == b->h && a->flip == b->flip && a->angle == b->angle && a->alpha == b->alpha &&
+	       a->r == b->r && a->g == b->g && a->b == b->b && a->src.x == b->src.x && a->src.y == b->src.y &&
+	       a->src.w == b->src.w && a->src.h == b->src.h;
+}
+
+/* 1 si `top` tapa al menos la mitad de `under` */
+static int covers_half(const Draw *top, const Draw *under)
+{
+	int x0 = top->x > under->x ? top->x : under->x, y0 = top->y > under->y ? top->y : under->y;
+	int x1 = top->x + top->w < under->x + under->w ? top->x + top->w : under->x + under->w;
+	int y1 = top->y + top->h < under->y + under->h ? top->y + top->h : under->y + under->h;
+
+	return x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) * 2 >= under->w * under->h;
+}
+
+static void dissolve_merge_draws(void)
+{
+	static uint8_t matched[SNAP_MAX], fresh[COMMANDS];
+	int count = draw_count, fresh_alpha = 255 - dissolve_old_alpha, has_box = 0, i, j;
+
+	memset(matched, 0, sizeof(matched));
+	for (i = 0; i < count; i++) {
+		Draw *d = &draws[i];
+
+		fresh[i] = 0;
+		if (d->layer == LAYER_BOX)
+			has_box = 1;
+		if (d->layer < LAYER_SPRITE0)
+			continue;
+		for (j = 0; j < snap_count; j++)
+			if (!matched[j] && snap_draws[j].layer >= LAYER_SPRITE0 && same_draw(d, &snap_draws[j]))
+				break;
+		if (j < snap_count) {
+			matched[j] = 1;
+			continue;
+		}
+		fresh[i] = 1;
+		d->alpha = d->alpha * fresh_alpha / 255;
+		d->fade = 1;
+	}
+	for (j = 0; j < snap_count; j++) {
+		Draw d = snap_draws[j];
+		int relieved = 0;
+
+		if (matched[j] || d.type == 3 || (d.texture && !texture_slot_live(d.slot, d.texture)))
+			continue;
+		if (d.layer < LAYER_SPRITE0) {
+			if (has_box)
+				continue; /* la caja y el texto nuevos ya estan: los viejos no se cruzan con ellos */
+		} else {
+			for (i = 0; i < count && !relieved; i++) {
+				if (fresh[i] && draws[i].layer >= LAYER_SPRITE0 && covers_half(&draws[i], &d)) {
+					relieved = 1;
+					d.layer = draws[i].layer;
+				}
+			}
+		}
+		if (!relieved) {
+			d.alpha = d.alpha * dissolve_old_alpha / 255;
+			d.fade = 1;
+		}
+		add(d); /* al final de la lista: dentro de su capa se dibuja primero, o sea detras de lo nuevo */
+	}
+}
+#endif
+
 void video_snapshot_draw(int l, int x, int y, int blend, int bright, int band_y, int band_bright)
 {
 	(void)x;
 	(void)y;
 	(void)band_y;
 	(void)band_bright;
+#ifdef SNAP_BAKE
+	if (snap_replay && snap_baked) {
+		/* Cuadro anterior completo encima de la escena nueva: dissolve con alfa 1 - p, fundido oscurecido y opaco. */
+		Draw d = {0};
+		d.type = 5;
+		d.layer = l;
+		d.texture = snap_target;
+		d.r = d.g = d.b = blend == 2 ? 128 : bright;
+		d.blend = blend != 0;
+		d.alpha = blend == 2 ? (bright * 2 > 255 ? 255 : bright * 2) : 255;
+		add(d);
+		return;
+	}
+#endif
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+	if (snap_replay) {
+		int i;
+
+		/* Una copia incompleta no debe oscurecer el cuadro nuevo: se usa corte. */
+		for (i = 0; i < snap_count; i++)
+			if (snap_draws[i].texture && !texture_slot_live(snap_draws[i].slot, snap_draws[i].texture))
+				return;
+	}
+#endif
+#if defined(_EE) || defined(__PSP__) || defined(__vita__)
+	if (snap_replay && snap_count && blend == 2) {
+		dissolve_active = 1; /* video_flip mezcla los dos cuadros (dissolve_merge_draws) */
+		dissolve_old_alpha = bright * 2 > 255 ? 255 : bright * 2;
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+		snap_live = 1;
+#endif
+		return;
+	}
+#endif
 	if (snap_replay && snap_count) {
 		int i;
+#if defined(_EE)
+		/* The fade-out frame draws no scene, so it would go out unsquashed and unclipped: the copy of a scene frame
+		 * then showed taller sprites spilling into the black bands. Draw it the way it was captured. */
+		if (snap_clipped)
+			frame_had_scene = 1;
+#endif
 		/* Orden: el bucle de video_flip recorre la lista de atras hacia adelante, o sea lo ultimo agregado se dibuja
 		 * primero (queda detras). Recorrer la copia hacia adelante reproduce el orden de pintado original. */
 		for (i = 0; i < snap_count && draw_count < COMMANDS - 1; i++) {
@@ -455,24 +841,43 @@ void video_snapshot_draw(int l, int x, int y, int blend, int bright, int band_y,
 				continue; /* la copia de si misma, si viniera del cuadro guardado */
 			if (d.texture && !texture_slot_live(d.slot, d.texture))
 				continue; /* la imagen ya salio de la caché: mejor un dibujo de menos que un punter colgando */
+			d.clipped = d.layer >= LAYER_SPRITE0; /* si no, en PS2 los pies asoman en la banda negra */
 			d.layer = l;  /* todo el cuadro anterior se repone por la capa de la transicion, encima de la escena nueva */
 			if (blend == 2) {
-				/* Dissolve: la escena nueva ya se dibuja con brillo p. La anterior debe
-				 * conservar su color y perder opacidad (1-p), no oscurecerse encima. */
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+				/* Escena nueva opaca, copia anterior con alfa 1-p. Conservar el blend original:
+				 * convertir un rectangulo opaco en semitransparente partiria otra vez su alfa por dos. */
+				d.alpha = d.alpha * bright / 128;
+				d.fade = 1;
+#else
+				/* Dissolve: la escena nueva ya se dibuja con brillo p. La anterior debe conservar su color y
+				 * perder opacidad (1-p), no oscurecerse encima. */
 				d.alpha = d.alpha * bright / 128;
 				d.blend = 1;
+#endif
 			} else {
 				d.r = d.r * bright / 128;
 				d.g = d.g * bright / 128;
 				d.b = d.b * bright / 128;
 			}
+#if !defined(_EE)
 			if (!blend)
 				d.blend = 0; /* el FADE quiere la copia opaca: se anula el alfa propio de cada dibujo */
+#endif
+			/* PS2 keeps each draw's own blend: the copy repeats the whole previous frame (opaque background
+			 * first), so it is opaque anyway, and without alpha every sprite showed a black box around it. */
 			add(d);
 		}
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+		snap_live = 1;
+#endif
 		return;
 	}
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+	if (snapshot && snapshot_valid) {
+#else
 	if (snapshot) {
+#endif
 		Draw d = {0};
 		d.type = 3;
 		d.layer = l;
@@ -488,19 +893,161 @@ void video_snapshot_draw(int l, int x, int y, int blend, int bright, int band_y,
 		d.texture = snapshot;
 		d.src = (SDL_Rect){0, VIEW_Y, SCREEN_W, VIEW_H};
 		add(d);
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+		snap_live = 1;
+#endif
 	}
 }
 void video_clip_scene(void)
 {
 	clip = 1;
+#if defined(_EE)
+	frame_had_scene = 1;
+#endif
 }
 void video_unclip(void)
 {
 	clip = 0;
 }
+#if defined(_EE)
+/* Bandas negras sobre lo que la escena pinto fuera de la franja 16:9 (personajes que sobresalen). */
+static void video_ps2_bars(void)
+{
+	SDL_Rect bar = {0, 0, SCREEN_W, 0};
+	int x, top, bottom;
+	SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+	map_pos(&x, &top, 0, VIEW_Y);
+	map_pos(&x, &bottom, 0, VIEW_Y + VIEW_H);
+	bar.h = top;
+	SDL_RenderFillRect(renderer, &bar);
+	bar.y = bottom;
+	bar.h = SCREEN_H - bottom;
+	SDL_RenderFillRect(renderer, &bar);
+}
+#endif
+/* Pinta una lista de dibujos en el destino actual del renderer: la pantalla o la copia del cuadro anterior. */
+static void render_list(Draw *list, int count, int clipped)
+{
+	SDL_Rect view_clip;
+	int layer, i;
+#if defined(_EE)
+	int bars_done = 0;
+
+	ps2_squash = clipped;
+#endif
+	/* SDL_SetRenderTarget deja el recorte del renderer en "sin recorte": el cache hay que invalidarlo igual. */
+	clip_applied_valid = 0;
+	SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+	SDL_RenderClear(renderer);
+	if (clipped)
+		map_rect(&view_clip, 0, VIEW_Y, SCREEN_W, VIEW_H);
+	for (layer = LAYER_BG; layer >= LAYER_DEBUG; layer--) {
+		apply_clip(clipped && layer >= LAYER_SPRITE0 ? &view_clip : NULL);
+#if defined(_EE)
+		/* After LAYER_FX too: the fade copy of the previous scene lives there and its sprites reach into the bands. */
+		if (clipped && !bars_done && layer < LAYER_FX) {
+			video_ps2_bars();
+			bars_done = 1;
+		}
+#endif
+		for (i = count - 1; i >= 0; i--) {
+			Draw *d = &list[i];
+			SDL_Rect dst;
+			if (d->layer != layer)
+				continue;
+			if (clipped && layer < LAYER_SPRITE0)
+				apply_clip(d->clipped ? &view_clip : NULL);
+			map_rect(&dst, d->x, d->y, d->w, d->h);
+			if (d->type == 1) {
+				SDL_SetRenderDrawBlendMode(renderer,
+				                           d->blend || d->fade ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+				SDL_SetRenderDrawColor(renderer, d->r, d->g, d->b,
+				                       (d->blend ? 128 : 255) * d->alpha / 255);
+				SDL_RenderFillRect(renderer, &dst);
+			} else if (d->type == 2) {
+#if SDL_TARGET_HAS_RENDER_GEOMETRY
+				int ax, ay, bx, by, cx, cy;
+				SDL_Vertex v[3];
+				map_pos(&ax, &ay, d->x, d->y);
+				map_pos(&bx, &by, d->x + d->w, d->y);
+				map_pos(&cx, &cy, d->x + d->w / 2, d->y + d->h);
+				v[0] = (SDL_Vertex){{(float)ax, (float)ay},
+				                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
+				                    {0, 0}};
+				v[1] = (SDL_Vertex){{(float)bx, (float)by},
+				                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
+				                    {0, 0}};
+				v[2] = (SDL_Vertex){{(float)cx, (float)cy},
+				                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
+				                    {0, 0}};
+				SDL_RenderGeometry(renderer, NULL, v, 3, NULL, 0);
+#else
+				SDL_Rect tr = {d->x, d->y, d->w > 0 ? d->w : 1, d->h > 0 ? d->h : 1};
+				SDL_SetRenderDrawColor(renderer, d->r, d->g, d->b, (Uint8)d->alpha);
+				SDL_RenderFillRect(renderer, &tr);
+#endif
+			} else if (d->type == 5) {
+				/* Copia del cuadro anterior pintada en una textura destino: ya trae su escala y sus bandas, asi que
+				 * ocupa la salida entera, sin recorte. */
+				SDL_SetTextureColorMod(d->texture, ps1_to_sdl(d->r), ps1_to_sdl(d->g), ps1_to_sdl(d->b));
+				SDL_SetTextureAlphaMod(d->texture, texture_alpha(d->alpha));
+				SDL_SetTextureBlendMode(d->texture, d->blend ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+				apply_clip(NULL);
+				SDL_RenderCopy(renderer, d->texture, NULL, NULL);
+			} else if (d->type == 3) {
+				int sr = ps1_to_sdl(d->r);
+				int sg = ps1_to_sdl(d->g);
+				int sb = ps1_to_sdl(d->b);
+				SDL_SetTextureColorMod(d->texture, sr, sg, sb);
+				SDL_SetTextureAlphaMod(d->texture, texture_alpha(d->alpha));
+				SDL_SetTextureBlendMode(d->texture,
+				                        d->blend || d->fade ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+#if defined(_EE)
+				SDL_SetTextureScaleMode(d->texture, ps2_squash ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+				if (ps2_squash) {
+					SDL_FRect half = {dst.x - PS2_HALF, dst.y - PS2_HALF, (float)dst.w, (float)dst.h};
+					SDL_RenderCopyF(renderer, d->texture, &d->src, &half);
+				} else
+#endif
+				SDL_RenderCopy(renderer, d->texture, &d->src, &dst);
+			} else if (d->texture) {
+				int sr, sg, sb;
+				if (d->texture == font) {
+					sr = d->r > 255 ? 255 : d->r;
+					sg = d->g > 255 ? 255 : d->g;
+					sb = d->b > 255 ? 255 : d->b;
+#if defined(_EE)
+					sr = (sr + 1) / 2;
+					sg = (sg + 1) / 2;
+					sb = (sb + 1) / 2;
+#endif
+				} else {
+					sr = ps1_to_sdl(d->r);
+					sg = ps1_to_sdl(d->g);
+					sb = ps1_to_sdl(d->b);
+				}
+				SDL_SetTextureColorMod(d->texture, sr, sg, sb);
+				SDL_SetTextureAlphaMod(d->texture, texture_alpha(d->alpha));
+				SDL_SetTextureBlendMode(d->texture,
+				                        d->blend || d->fade ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+#if defined(_EE)
+				SDL_SetTextureScaleMode(d->texture, ps2_squash ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+				if (ps2_squash) {
+					SDL_FRect half = {dst.x - PS2_HALF, dst.y - PS2_HALF, (float)dst.w, (float)dst.h};
+					SDL_RenderCopyExF(renderer, d->texture, &d->src, &half, d->angle, NULL,
+					                  d->flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+				} else
+#endif
+				SDL_RenderCopyEx(renderer, d->texture, &d->src, &dst, d->angle, NULL,
+				                 d->flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+			}
+		}
+	}
+}
+
 void video_flip(void)
 {
-	int layer, i;
 	if (getenv("VN_FAST") && getenv("SDL_VIDEODRIVER") && strcmp(getenv("SDL_VIDEODRIVER"), "dummy") == 0 &&
 	    (!getenv("VN_SHOT_DIR") || !shot_requested)) {
 		draw_count = 0;
@@ -509,8 +1056,10 @@ void video_flip(void)
 		return;
 	}
 	if (renderer) {
-		SDL_Rect view_clip;
-		int clipped = 0;
+#if defined(_EE) && defined(VN_TRACE)
+		uint32_t perf_in = SDL_GetTicks();
+#endif
+		int clipped;
 #if defined(VN_TRACE) || defined(VN_PSP_PROGRESS)
 		/* Maridaje entrada/salida del vuelco: si el log termina con una ENTRADA sin su SALIDA, el cuadro se queda
 		 * dentro del dibujo o del SDL_RenderPresent (el GE), no en el bucle del juego. Es la pieza que faltaba para
@@ -526,99 +1075,126 @@ void video_flip(void)
 			fflush(stdout); /* el par que importa es el ultimo antes de la parada: sin vaciar se pierde con el proceso */
 		}
 #endif
-		SDL_SetRenderTarget(renderer, NULL);
-		/* SDL_SetRenderTarget deja el recorte del renderer en "sin recorte": el cache hay que invalidarlo igual. */
-		clip_applied_valid = 0;
-		SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-		SDL_RenderClear(renderer);
-		if (clip) {
-			map_rect(&view_clip, 0, VIEW_Y, SCREEN_W, VIEW_H);
-			clipped = 1;
-		}
-		for (layer = LAYER_BG; layer >= LAYER_DEBUG; layer--) {
-			apply_clip(clipped && layer >= LAYER_SPRITE0 ? &view_clip : NULL);
-			for (i = draw_count - 1; i >= 0; i--) {
-				Draw *d = &draws[i];
-				SDL_Rect dst;
-				if (d->layer != layer)
-					continue;
-				map_rect(&dst, d->x, d->y, d->w, d->h);
-				if (d->type == 1) {
-					SDL_SetRenderDrawBlendMode(renderer,
-					                           d->blend ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-					SDL_SetRenderDrawColor(renderer, d->r, d->g, d->b,
-					                       (d->blend ? 128 : 255) * d->alpha / 255);
-					SDL_RenderFillRect(renderer, &dst);
-				} else if (d->type == 2) {
-#if SDL_TARGET_HAS_RENDER_GEOMETRY
-					int ax, ay, bx, by, cx, cy;
-					SDL_Vertex v[3];
-					map_pos(&ax, &ay, d->x, d->y);
-					map_pos(&bx, &by, d->x + d->w, d->y);
-					map_pos(&cx, &cy, d->x + d->w / 2, d->y + d->h);
-					v[0] = (SDL_Vertex){{(float)ax, (float)ay},
-					                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
-					                    {0, 0}};
-					v[1] = (SDL_Vertex){{(float)bx, (float)by},
-					                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
-					                    {0, 0}};
-					v[2] = (SDL_Vertex){{(float)cx, (float)cy},
-					                    {(Uint8)d->r, (Uint8)d->g, (Uint8)d->b, (Uint8)d->alpha},
-					                    {0, 0}};
-					SDL_RenderGeometry(renderer, NULL, v, 3, NULL, 0);
-#else
-					SDL_Rect tr = {d->x, d->y, d->w > 0 ? d->w : 1, d->h > 0 ? d->h : 1};
-					SDL_SetRenderDrawColor(renderer, d->r, d->g, d->b, (Uint8)d->alpha);
-					SDL_RenderFillRect(renderer, &tr);
+#if defined(_EE) || defined(__PSP__) || defined(__vita__)
+		if (dissolve_active)
+			dissolve_merge_draws();
 #endif
-				} else if (d->type == 3) {
-					int sr = ps1_to_sdl(d->r);
-					int sg = ps1_to_sdl(d->g);
-					int sb = ps1_to_sdl(d->b);
-					SDL_SetTextureColorMod(d->texture, sr, sg, sb);
-					SDL_SetTextureAlphaMod(d->texture, (Uint8)d->alpha);
-					SDL_SetTextureBlendMode(d->texture,
-					                        d->blend ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
-					SDL_RenderCopy(renderer, d->texture, &d->src, &dst);
-				} else if (d->texture) {
-					int sr, sg, sb;
-					if (d->texture == font) {
-						sr = d->r > 255 ? 255 : d->r;
-						sg = d->g > 255 ? 255 : d->g;
-						sb = d->b > 255 ? 255 : d->b;
-					} else {
-						sr = ps1_to_sdl(d->r);
-						sg = ps1_to_sdl(d->g);
-						sb = ps1_to_sdl(d->b);
-					}
-					SDL_SetTextureColorMod(d->texture, sr, sg, sb);
-					SDL_SetTextureAlphaMod(d->texture, (Uint8)d->alpha);
-					SDL_SetTextureBlendMode(d->texture,
-					                        d->blend ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_BLEND);
-					SDL_RenderCopyEx(renderer, d->texture, &d->src, &dst, d->angle, NULL,
-					                 d->flip ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
-				}
-			}
-		}
+		SDL_SetRenderTarget(renderer, NULL);
+#if defined(_EE)
+		if (frame_had_scene)
+			clip = 1;
+		frame_had_scene = 0;
+#endif
+		clipped = clip != 0;
+#if defined(_EE)
+		clip = 0;
+#endif
+		render_list(draws, draw_count, clipped);
 		if (!snap_frozen && draw_count) {
 			/* El cuadro que acabamos de volcar es el "anterior" para la proxima transicion. Mientras hay una en
 			 * curso NO se re-copia: si no, la transicion se cruzaria contra si misma. */
+#if defined(SDL_TARGET_HD_PORT) && SDL_TARGET_HD_PORT
+			/* Copia incompleta (mas dibujos que SNAP_MAX) = transicion a corte, no un cuadro a medias. */
+			int n = draw_count > SNAP_MAX ? 0 : draw_count;
+#else
 			int n = draw_count > SNAP_MAX ? SNAP_MAX : draw_count;
+#endif
 			if (draw_count > SNAP_MAX)
 				snap_dropped++;
 			memcpy(snap_draws, draws, sizeof(Draw) * n);
 			snap_count = n;
+			snap_clipped = clipped;
 		}
 		apply_clip(NULL);
+#if defined(_EE)
+		ps2_squash = 0;
+#endif
+#if defined(_EE) || defined(__PSP__) || defined(__vita__)
+		dissolve_active = 0;
+#endif
 		if (shot_requested) {
 			SDL_RenderFlush(renderer);
 			capture_pixels(1);
 		}
 		SDL_RenderPresent(renderer);
+#if defined(_EE) && defined(VN_TRACE)
+		{
+			/* Ritmo real: ms de los ultimos 60 cuadros (1000 = 60 fps), cuanto se fue en dibujar y el peor cuadro. */
+			static uint32_t perf_out, perf_mark, perf_flip, perf_worst;
+			uint32_t now = SDL_GetTicks();
+			perf_flip += now - perf_in;
+			if (perf_out && now - perf_out > perf_worst)
+				perf_worst = now - perf_out;
+			perf_out = now;
+			if (!(flip_entrada % 60)) {
+				/* VRAM que piden las texturas de este cuadro: quedan ~1800 KB tras los dos framebuffers; si no
+				 * caben, gsKit las desaloja y las vuelve a subir en cada cuadro. */
+				int a, b, vram = 0;
+				for (a = 0; a < draw_count; a++) {
+					Uint32 format;
+					int tw, th;
+					for (b = 0; b < a && draws[b].texture != draws[a].texture; b++)
+						;
+					if (b < a || !draws[a].texture || SDL_QueryTexture(draws[a].texture, &format, NULL, &tw, &th))
+						continue;
+					vram += tw * th * SDL_BYTESPERPIXEL(format) / 1024;
+				}
+				printf("perf: it=%lu ms=%u flip=%u peor=%u draws=%d vram=%d\n", flip_entrada,
+				       (unsigned)(now - perf_mark), (unsigned)perf_flip, (unsigned)perf_worst, draw_count, vram);
+				perf_mark = now;
+				perf_flip = perf_worst = 0;
+			}
+		}
+#endif
+#if defined(VN_TRACE)
+	{
+		/* T-1135: histograma de cuadros por tiempo entre flips (ms de pared, con vsync) y peor salto.
+		 * Sin esto no hay forma de contar cuadros >16.7 ms en PSP/Vita (y >20 ms en PS2).
+		 * Cero costo sin VN_TRACE. */
+		static uint32_t pf_last, pf_sum, pf_n, pf_worst, pf_hist[5];
+		uint32_t now = SDL_GetTicks(), dt = pf_last ? now - pf_last : 0;
+		unsigned bucket = 0;
+
+		if (pf_last) {
+			if (dt > 50)
+				bucket = 4;
+			else if (dt > 34)
+				bucket = 3;
+			else if (dt > 20)
+				bucket = 2;
+			else if (dt > 17)
+				bucket = 1;
+			pf_hist[bucket]++;
+			pf_sum += dt;
+			pf_n++;
+			if (dt > pf_worst)
+				pf_worst = dt;
+			if (dt > 20) {
+				printf("slow: cuadro=%d ms=%u draws=%d\n", frames, (unsigned)dt, draw_count);
+				fflush(stdout);
+			}
+		}
+		pf_last = now;
+		if (flip_entrada && !(flip_entrada % 3600)) {
+			printf("fps: cuadros=%d n=%u suma=%u h17=%u h20=%u h34=%u h50=%u hmax=%u peor=%u\n",
+			       frames, pf_n, pf_sum, pf_hist[0], pf_hist[1], pf_hist[2], pf_hist[3], pf_hist[4],
+			       pf_worst);
+			fflush(stdout);
+		}
+	}
+#endif
 #if defined(VN_TRACE) || defined(VN_PSP_PROGRESS)
 		if (flip_entrada && !(flip_entrada % 300)) {
 			printf("hb2: flip_salida it=%lu cuadros=%d\n", flip_entrada, frames);
 			fflush(stdout);
+#if defined(_EE)
+			{
+				/* RAM del EE (32 MB en total): `arena` es lo pedido al sistema, `used` lo vivo ahora. */
+				struct mallinfo info = mallinfo();
+				printf("mem: used=%d arena=%d\n", (int)info.uordblks, (int)info.arena);
+				fflush(stdout);
+			}
+#endif
 		}
 #endif
 	}
@@ -675,6 +1251,21 @@ void video_flip(void)
 #endif
 	frames++;
 	vblanks++;
+#ifdef VN_FREEZE_FRAME
+	/* T-1140: congela el juego en el cuadro dado para capturar disolvencias a mitad con PrintWindow.
+	 * Solo existe si se compila con -DVN_FREEZE_FRAME=N; sin el define no hay cambio alguno. */
+	{
+		static int freeze_done;
+
+		if (!freeze_done && frames >= VN_FREEZE_FRAME) {
+			freeze_done = 1;
+			printf("freeze: cuadro=%d\n", frames);
+			fflush(stdout);
+			for (;;)
+				SDL_Delay(100);
+		}
+	}
+#endif
 }
 int video_frames(void)
 {
@@ -785,3 +1376,6 @@ void sdl_shot_request(void)
 {
 	shot_requested = 1;
 }
+#else
+typedef int ps3_rsx_sdl_video_stub;
+#endif

@@ -15,6 +15,96 @@ const char *cd_root(void)
 {
 	return root;
 }
+#if defined(__ORBIS__)
+/* El candidato vale si trae FONT.BIN (el primer archivo que abre el arranque, engine/app/main.c:2816).
+ * path es el directorio del candidato; el nombre del centinela se añade aqui y solo aqui (T-1010). */
+static int ps4_data_dir_exists(const char *path)
+{
+	char probe[600];
+	FILE *f;
+	if (snprintf(probe, sizeof(probe), "%s/FONT.BIN", path) >= (int)sizeof(probe))
+		return 0;
+	f = fopen(probe, "rb");
+	if (!f)
+		return 0;
+	fclose(f);
+	return 1;
+}
+#endif
+#if defined(_EE)
+#include <kernel.h>
+#include <iopcontrol.h>
+#include <iopheap.h>
+#include <loadfile.h>
+#include <stdbool.h>
+#include <unistd.h>
+#include <ps2_cdfs_driver.h>
+#include <ps2_fileXio_driver.h>
+#include <ps2_usb_driver.h>
+static int ps2_data_at(const char *candidate)
+{
+	char path[600];
+	FILE *f;
+	snprintf(path, sizeof(path), "%s/FONT.BIN", candidate);
+	f = fopen(path, "rb");
+	if (!f)
+		return 0;
+	fclose(f);
+	snprintf(root, sizeof(root), "%s", candidate);
+	return 1;
+}
+/* Arranque en PS2. Desde PCSX2 (host:) los datos salen de host:disc y el IOP se deja como esta. En consola
+ * (uLaunchELF/FreeMcBoot desde USB, o disco/ISO) el IOP trae los modulos del lanzador: se reinicia y se cargan
+ * solo los controladores de donde estan los datos. La carpeta DATA va junto al ELF. */
+void ps2_boot(void)
+{
+	static int done;
+	char cwd[256] = "", beside[300];
+	int tries, disc;
+	size_t n;
+	if (done)
+		return;
+	done = 1;
+	if (!getcwd(cwd, sizeof(cwd)))
+		cwd[0] = 0;
+	SifInitRpc(0);
+#ifndef VN_PS2_FORCE_CONSOLE
+	if (!strncmp(cwd, "host", 4)) {
+		sbv_patch_enable_lmb();
+		sbv_patch_disable_prefix_check();
+		return;
+	}
+#endif
+	while (!SifIopReset("", 0)) {
+	}
+	while (!SifIopSync()) {
+	}
+	SifInitRpc(0);
+	SifLoadFileInit();
+	SifInitIopHeap();
+	sbv_patch_enable_lmb();
+	sbv_patch_disable_prefix_check();
+	sbv_patch_fileio();
+	init_fileXio_driver();
+	disc = !strncmp(cwd, "cdrom", 5) || !strncmp(cwd, "cdfs", 4);
+	if (disc)
+		init_cdfs_driver();
+	else
+		init_usb_driver(true);
+	n = strlen(cwd);
+	while (n && (cwd[n - 1] == '/' || cwd[n - 1] == '\\'))
+		cwd[--n] = 0;
+	snprintf(beside, sizeof(beside), "%s/DATA", cwd);
+	/* La memoria USB tarda unos segundos en enumerarse despues de reiniciar el IOP. */
+	for (tries = 0; tries < 150; tries++) {
+		if (disc ? ps2_data_at("cdfs:/DATA") : (ps2_data_at(beside) || ps2_data_at("mass:/SNOOT/DATA")))
+			break;
+		SDL_Delay(100);
+	}
+	printf("cd: PS2 arranque=%s datos=%s intentos=%d\n", cwd, root, tries);
+	fflush(stdout);
+}
+#endif
 static void psp_stage_shot_names(void)
 {
 #if defined(__PSP__)
@@ -45,6 +135,15 @@ int cd_init(void)
 		snprintf(root, sizeof(root), "%s", p);
 		return 1;
 	}
+#if defined(__ORBIS__)
+	/* Instalado limpio, los datos van dentro del FPKG (/app0/data, solo lectura); en desarrollo
+	 * (FTP, shadPS4), en /data/snoot. Sin candidatos con FONT.BIN se conserva el valor compilado. */
+	{
+		char data[512];
+		if (ps4_find_data_dir_with(data, sizeof(data), ps4_data_dir_exists))
+			snprintf(root, sizeof(root), "%s", data);
+	}
+#endif
 	if (SDL_TARGET_FIND_GAME_BASE(base, sizeof(base)))
 		snprintf(root, sizeof(root), "%s/DATA", base);
 #ifdef VN_TRACE
@@ -68,7 +167,7 @@ static void make_path(const char *path)
 	for (i = (int)strlen(root) + 1; filename[i]; i++)
 		filename[i] = (char)toupper((unsigned char)filename[i]);
 }
-int cd_find(const char *p, int *lba, int *size)
+static int find_file(const char *p, int *lba, int *size)
 {
 	FILE *f;
 	long n;
@@ -85,7 +184,41 @@ int cd_find(const char *p, int *lba, int *size)
 		*size = (int)n;
 	return 0;
 }
-int cd_read_file(const char *p, void *b, int cap)
+#if defined(_EE)
+/* Un solo hilo a la vez en el sistema de archivos. El fio de `host:` no aguanta dos (TLB Miss en _request_end de
+ * sifrpc.c y lecturas rotas) y el hilo de audio abre y cierra archivos todo el rato (PS2Stream, vorbis_stb.c). */
+static int io_sema = -1;
+
+void ps2_io_lock(void)
+{
+	if (io_sema < 0) { /* la primera llamada es del arranque, antes de crear el hilo de audio */
+		ee_sema_t sema = {0};
+		sema.init_count = sema.max_count = 1;
+		io_sema = CreateSema(&sema);
+	}
+	WaitSema(io_sema);
+}
+
+void ps2_io_unlock(void)
+{
+	SignalSema(io_sema);
+}
+#else
+#define ps2_io_lock()
+#define ps2_io_unlock()
+#endif
+
+int cd_find(const char *p, int *lba, int *size)
+{
+	int found;
+
+	ps2_io_lock();
+	found = find_file(p, lba, size);
+	ps2_io_unlock();
+	return found;
+}
+
+static int read_file(const char *p, void *b, int cap)
 {
 	FILE *f;
 	long n;
@@ -102,6 +235,15 @@ int cd_read_file(const char *p, void *b, int cap)
 	}
 	fclose(f);
 	return (int)n;
+}
+int cd_read_file(const char *p, void *b, int cap)
+{
+	int size;
+
+	ps2_io_lock();
+	size = read_file(p, b, cap);
+	ps2_io_unlock();
+	return size;
 }
 int cd_read_sectors(int l, int n, void *b)
 {

@@ -10,6 +10,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__PSL1GHT__)
+#include "vm.h"
+#include "rsx_ui.h"
+#endif
+#if defined(__ORBIS__)
+#include "vm.h"
+/* API por enlace del backend SDL; no pertenece al contrato del núcleo. */
+extern void sdl_img_frame(const Image *image, int layer, int x, int y, int w, int h, int left, int top, int right,
+                          int bottom);
+#endif
+
+/* Puerta HD (T-890): menú nativo 16:9 a resolución HD con el diseño del original
+ * (games/snoot/hd/hd_menu.c). Solo declara y llama código nuevo cuando está encendida;
+ * apagada, este archivo preprocesa idéntico a main (compare_shared_preproc.py). Es más
+ * estricta que VN_HD_PORT de engine/app/main.c a propósito: aquí solo los menús que ya
+ * usan VN_VITA_NATIVE_MENU. PS4 la activa al definir ese menú como PS3. */
+#ifndef SNOOT_HD_MENUS
+#if defined(VN_VITA_NATIVE_MENU) && defined(SCREEN_W) && SCREEN_W >= 1280
+#define SNOOT_HD_MENUS 1
+#else
+#define SNOOT_HD_MENUS 0
+#endif
+#endif
+#if SNOOT_HD_MENUS
+#include "hd/hd_gallery.h"
+#include "hd/hd_menu.h"
+#include "ui_text.h"
+#endif
+
+#ifdef VN_PS2_NATIVE_MENU
+#define MENU_VIEW_Y VIEW_Y
+#define MENU_VIEW_H VIEW_H
+#else
+#define MENU_VIEW_Y 0
+#define MENU_VIEW_H SCREEN_H
+#endif
 
 /* API por enlace de los backends SDL; no pertenece al contrato del núcleo. */
 extern void img_release(Image *image);
@@ -36,15 +72,27 @@ static struct {
 static int gallery_tabs_count, gallery_tab, gallery_cursor, gallery_view, gallery_zoom;
 static int gallery_pan_x, gallery_pan_y;
 
-static int menu_scale(void)
-{
-	int scale = SCREEN_W / 480;
-	return scale > 0 ? scale : 1;
-}
-
 static int menu_px(int value)
 {
-	return value * menu_scale();
+	return value * SCREEN_W / 480;
+}
+
+static int menu_y(int value)
+{
+#ifdef VN_PS2_NATIVE_MENU
+	return VIEW_Y + menu_px(value);
+#else
+	return menu_px(value);
+#endif
+}
+
+static int menu_view_bottom(void)
+{
+#ifdef VN_PS2_NATIVE_MENU
+	return VIEW_Y + VIEW_H;
+#else
+	return SCREEN_H;
+#endif
 }
 
 static int menu_image_limit(void)
@@ -74,8 +122,30 @@ void snoot_psp_menu_release(void)
 	loaded_page[0] = 0;
 }
 
+#if SNOOT_HD_MENUS
+/* Título HD con entradas explícitas (el original no usa Continuar/Galería);
+ * sin arte cae a la página horneada como el gancho por nombre. */
+int snoot_psp_menu_draw_title(const char *const *items, int count, int cursor, int epilogue)
+{
+	char page[16];
+
+	if (count > 0 && count <= 5 && hd_draw_title(items, count, cursor, epilogue))
+		return 1;
+	snprintf(page, sizeof(page), "MENU%d%s", cursor, epilogue ? "E" : "");
+	return snoot_psp_menu_draw(page);
+}
+#endif
+
 int snoot_psp_menu_draw(const char *page)
 {
+#if SNOOT_HD_MENUS
+	int cursor, epilogue;
+
+	/* Título en vivo con el diseño original; sin arte HD cae a la página horneada. */
+	if (hd_menu_page(page, &cursor, &epilogue) && cursor >= 0 && cursor < 5 &&
+	    hd_draw_title(game_text + T_TITLE_START, 5, cursor, epilogue))
+		return 1;
+#endif
 	if (strcmp(loaded_page, page) != 0) {
 		char name[32];
 		uint8_t *data;
@@ -100,12 +170,174 @@ int snoot_psp_menu_draw(const char *page)
 		snprintf(loaded_page, sizeof(loaded_page), "%s", page);
 		printf("menu: original es page=%s size=%dx%d\n", page, page_image.w, page_image.h);
 	}
-	img_draw(&page_image, LAYER_BOX, 0, 0);
+	img_draw(&page_image, LAYER_BOX, 0,
+#ifdef VN_PS2_NATIVE_MENU
+	         page_image.full_h >= SCREEN_H ? 0 : VIEW_Y
+#else
+	         0
+#endif
+	);
 	return 1;
 }
 
+#if defined(__PSL1GHT__)
+static struct {
+	int count, first, visible, top, left, width;
+	int height[VM_MENU_MAX];
+} choice_layout;
+
+static void choice_draw_ps3(const char *const *choices, int count, int cursor)
+{
+	int i, total, center = MENU_VIEW_H * 405 / 1080;
+	int spacing = MENU_VIEW_H * 33 / 1080;
+	int padding = (MENU_VIEW_H * 8 + 540) / 1080;
+	int border = (SCREEN_W * 150 + 960) / 1920;
+	int max_height = 2 * (center - MENU_VIEW_H * 30 / 1080);
+	const char *files[] = {"CHOICE_IDLE.IMG", "CHOICE_HOVER.IMG"};
+
+	memset(&choice_layout, 0, sizeof(choice_layout));
+	if (count < 1 || count > VM_MENU_MAX)
+		return;
+	for (i = 0; i < 2; i++)
+		if (!choice[i].loaded)
+			load_image(files[i], &choice[i]);
+	if (!choice[0].loaded || !choice[1].loaded)
+		return;
+	choice_layout.count = count;
+	choice_layout.width = choice[0].full_w;
+	choice_layout.left = (SCREEN_W - choice_layout.width) / 2;
+	for (i = 0; i < count; i++) {
+		const char *text = choices[i];
+		int lines = 1;
+
+		for (; *text; text++)
+			if (*text == '\n')
+				lines++;
+		choice_layout.height[i] = lines * font_line_height() + 2 * padding;
+		if (choice_layout.height[i] < choice[0].full_h)
+			choice_layout.height[i] = choice[0].full_h;
+	}
+	/* Desplazar la ventana hasta incluir el cursor, sin sacar el grupo del borde superior. */
+	for (;;) {
+		total = 0;
+		choice_layout.visible = 0;
+		for (i = choice_layout.first; i < count; i++) {
+			int next = total + (choice_layout.visible ? spacing : 0) + choice_layout.height[i];
+
+			if (choice_layout.visible && next > max_height)
+				break;
+			total = next;
+			choice_layout.visible++;
+		}
+		if (cursor < choice_layout.first + choice_layout.visible || choice_layout.first + 1 >= count)
+			break;
+		choice_layout.first++;
+	}
+	choice_layout.top = MENU_VIEW_Y + center - total / 2;
+	total = choice_layout.top;
+	for (i = choice_layout.first; i < choice_layout.first + choice_layout.visible; i++) {
+		const char *line = choices[i];
+		int selected = i == cursor;
+		int y = total + padding;
+
+		rsx_img_frame(&choice[selected], LAYER_BOX, choice_layout.left, total, choice_layout.width,
+		              choice_layout.height[i], border, padding, border, padding);
+		do {
+			font_draw_variant(LAYER_TEXT, (SCREEN_W - font_width(line)) / 2, y, line, 0,
+			                  selected ? 255 : 204, selected ? 255 : 204, selected ? 255 : 204);
+			y += font_line_height();
+			line = strchr(line, '\n');
+			if (line)
+				line++;
+		} while (line);
+		total += choice_layout.height[i] + spacing;
+	}
+}
+#endif
+
+#if defined(__ORBIS__)
+/* PS4 dibuja a 1920x1080, la resolucion de gui.rpy: las medidas del original van 1:1, sin escalar.
+ * gui.rpy:244-247 (ancho 1185, alto automatico, bordes 150/8), gui.rpy:299 (separacion 33) y
+ * screens.rpy:242-246 (grupo centrado en y=405). */
+static struct {
+	int count, first, visible, top, left, width;
+	int height[VM_MENU_MAX];
+} choice_layout_ps4;
+
+static void choice_draw_ps4(const char *const *choices, int count, int cursor)
+{
+	int i, total, spacing = 33, padding = 8, border = 150, center = 405;
+	int max_height = 2 * (center - 30);
+	const char *files[] = {"CHOICE_IDLE.IMG", "CHOICE_HOVER.IMG"};
+
+	memset(&choice_layout_ps4, 0, sizeof(choice_layout_ps4));
+	if (count < 1 || count > VM_MENU_MAX)
+		return;
+	for (i = 0; i < 2; i++)
+		if (!choice[i].loaded)
+			load_image(files[i], &choice[i]);
+	if (!choice[0].loaded || !choice[1].loaded)
+		return;
+	choice_layout_ps4.count = count;
+	choice_layout_ps4.width = choice[0].full_w;
+	choice_layout_ps4.left = (SCREEN_W - choice_layout_ps4.width) / 2;
+	for (i = 0; i < count; i++) {
+		const char *text = choices[i];
+		int lines = 1;
+
+		for (; *text; text++)
+			if (*text == '\n')
+				lines++;
+		choice_layout_ps4.height[i] = lines * font_line_height() + 2 * padding;
+		if (choice_layout_ps4.height[i] < choice[0].full_h)
+			choice_layout_ps4.height[i] = choice[0].full_h;
+	}
+	/* Desplazar la ventana hasta incluir el cursor, sin sacar el grupo del borde superior. */
+	for (;;) {
+		total = 0;
+		choice_layout_ps4.visible = 0;
+		for (i = choice_layout_ps4.first; i < count; i++) {
+			int next = total + (choice_layout_ps4.visible ? spacing : 0) + choice_layout_ps4.height[i];
+
+			if (choice_layout_ps4.visible && next > max_height)
+				break;
+			total = next;
+			choice_layout_ps4.visible++;
+		}
+		if (cursor < choice_layout_ps4.first + choice_layout_ps4.visible ||
+		    choice_layout_ps4.first + 1 >= count)
+			break;
+		choice_layout_ps4.first++;
+	}
+	choice_layout_ps4.top = MENU_VIEW_Y + center - total / 2;
+	total = choice_layout_ps4.top;
+	for (i = choice_layout_ps4.first; i < choice_layout_ps4.first + choice_layout_ps4.visible; i++) {
+		const char *line = choices[i];
+		int selected = i == cursor;
+		int y = total + padding;
+
+		sdl_img_frame(&choice[selected], LAYER_BOX, choice_layout_ps4.left, total, choice_layout_ps4.width,
+		              choice_layout_ps4.height[i], border, padding, border, padding);
+		do {
+			font_draw_variant(LAYER_TEXT, (SCREEN_W - font_width_variant(line, 0)) / 2, y, line, 0,
+			                  selected ? 255 : 204, selected ? 255 : 204, selected ? 255 : 204);
+			y += font_line_height();
+			line = strchr(line, '\n');
+			if (line)
+				line++;
+		} while (line);
+		total += choice_layout_ps4.height[i] + spacing;
+	}
+}
+#endif
+
 void snoot_psp_choice_draw(const char *const *choices, int count, int cursor)
 {
+#if defined(__PSL1GHT__)
+	choice_draw_ps3(choices, count, cursor);
+#elif defined(__ORBIS__)
+	choice_draw_ps4(choices, count, cursor);
+#else
 	int i, first, visible, row_height, spacing, total_height, top, max_rows;
 	Image *idle = &choice[0], *hover = &choice[1];
 	const char *files[] = {"CHOICE_IDLE.IMG", "CHOICE_HOVER.IMG"};
@@ -116,12 +348,12 @@ void snoot_psp_choice_draw(const char *const *choices, int count, int cursor)
 	if (!idle->loaded || !hover->loaded || count < 1)
 		return;
 	row_height = idle->full_h;
-	spacing = SCREEN_H * 33 / 1080;
-	max_rows = (SCREEN_H - SCREEN_H * 60 / 1080 + spacing) / (row_height + spacing);
+	spacing = MENU_VIEW_H * 33 / 1080;
+	max_rows = (MENU_VIEW_H - MENU_VIEW_H * 60 / 1080 + spacing) / (row_height + spacing);
 	visible = count < max_rows ? count : max_rows;
 	first = cursor >= visible ? cursor - visible + 1 : 0;
 	total_height = visible * row_height + (visible - 1) * spacing;
-	top = SCREEN_H * 405 / 1080 - total_height / 2;
+	top = MENU_VIEW_Y + MENU_VIEW_H * 405 / 1080 - total_height / 2;
 	for (i = 0; i < visible; i++) {
 		int selected = first + i == cursor;
 		Image *button = selected ? hover : idle;
@@ -132,20 +364,51 @@ void snoot_psp_choice_draw(const char *const *choices, int count, int cursor)
 		font_draw(LAYER_TEXT, text_x, text_y, choices[first + i], selected ? 255 : 204, selected ? 255 : 204,
 		          selected ? 255 : 204);
 	}
+#endif
 }
 
 int snoot_psp_choice_hit(int x, int y, int count, int cursor, int *row)
 {
+#if defined(__PSL1GHT__)
+	int i, top = choice_layout.top;
+
+	(void)cursor;
+	if (count != choice_layout.count || x < choice_layout.left || x >= choice_layout.left + choice_layout.width)
+		return 0;
+	for (i = choice_layout.first; i < choice_layout.first + choice_layout.visible; i++) {
+		if (y >= top && y < top + choice_layout.height[i]) {
+			*row = i;
+			return 1;
+		}
+		top += choice_layout.height[i] + MENU_VIEW_H * 33 / 1080;
+	}
+	return 0;
+#elif defined(__ORBIS__)
+	int i, top = choice_layout_ps4.top;
+
+	(void)cursor;
+	if (count != choice_layout_ps4.count || x < choice_layout_ps4.left ||
+	    x >= choice_layout_ps4.left + choice_layout_ps4.width)
+		return 0;
+	for (i = choice_layout_ps4.first; i < choice_layout_ps4.first + choice_layout_ps4.visible; i++) {
+		if (y >= top && y < top + choice_layout_ps4.height[i]) {
+			*row = i;
+			return 1;
+		}
+		top += choice_layout_ps4.height[i] + 33;
+	}
+	return 0;
+#else
 	int i, visible, spacing, top, first, max_rows, row_height;
 	if (!choice[0].loaded) load_image("CHOICE_IDLE.IMG", &choice[0]);
 	if (!choice[1].loaded) load_image("CHOICE_HOVER.IMG", &choice[1]);
 	if (!choice[0].loaded || count < 1) return 0;
 	row_height = choice[0].full_h;
-	spacing = SCREEN_H * 33 / 1080;
-	max_rows = (SCREEN_H - SCREEN_H * 60 / 1080 + spacing) / (row_height + spacing);
+	spacing = MENU_VIEW_H * 33 / 1080;
+	max_rows = (MENU_VIEW_H - MENU_VIEW_H * 60 / 1080 + spacing) / (row_height + spacing);
 	visible = count < max_rows ? count : max_rows;
 	first = cursor >= visible ? cursor - visible + 1 : 0;
-	top = SCREEN_H * 405 / 1080 - (visible * row_height + (visible - 1) * spacing) / 2;
+	top = MENU_VIEW_Y + MENU_VIEW_H * 405 / 1080 - (visible * row_height + (visible - 1) * spacing) / 2;
 	if (x < (SCREEN_W - choice[0].full_w) / 2 || x >= (SCREEN_W + choice[0].full_w) / 2) return 0;
 	for (i = 0; i < visible; i++) {
 		int y0 = top + i * (row_height + spacing);
@@ -155,12 +418,21 @@ int snoot_psp_choice_hit(int x, int y, int count, int cursor, int *row)
 		}
 	}
 	return 0;
+#endif
 }
 
 void snoot_psp_options_draw(int music_level, int sfx_level, int text_cps, int auto_forward, int cursor,
                             int transitions, int skip_unseen, int skip_after_choices, int chapter_select,
                             int system_menu)
 {
+#if SNOOT_HD_MENUS
+	/* Opciones con el diseño original (hd_draw_options trae su fondo); sin arte HD cae al nativo. */
+	if (hd_options_ready()) {
+		hd_draw_options(music_level, sfx_level, text_cps, auto_forward, transitions, skip_unseen,
+		                skip_after_choices, chapter_select, cursor);
+		return;
+	}
+#endif
 #ifdef VN_VITA_NATIVE_MENU
 	int i, j;
 	const int levels[] = {music_level, sfx_level};
@@ -169,9 +441,9 @@ void snoot_psp_options_draw(int music_level, int sfx_level, int text_cps, int au
 	                        "Abrir selector", "Volver"};
 	const char *transition_values[] = {"Ninguna", "Reducidas", "Completas"};
 	snoot_psp_menu_draw(system_menu ? "SYSTEM_MENU" : "OPTIONS");
-	font_draw(LAYER_TEXT, menu_px(35), menu_px(10), "Opciones", 128, 128, 128);
+	font_draw(LAYER_TEXT, menu_px(35), menu_y(10), "Opciones", 128, 128, 128);
 	for (i = 0; i < 11; i++) {
-		int y = menu_px(32 + i * 20);
+		int y = menu_y(32 + i * 20);
 		int selected = cursor == i;
 		const char *value = NULL;
 		font_draw(LAYER_TEXT, menu_px(35), y, labels[i], selected ? 0 : 128, 128, selected ? 1 : 128);
@@ -208,9 +480,9 @@ void snoot_psp_options_draw(int music_level, int sfx_level, int text_cps, int au
 	const int levels[] = {music_level, sfx_level};
 	const char *labels[] = {"Música", "Efectos", "Velocidad texto", "Avance auto", "Volver"};
 	snoot_psp_menu_draw("OPTIONS");
-	font_draw(LAYER_TEXT, menu_px(55), menu_px(34), "Opciones", 128, 128, 128);
+	font_draw(LAYER_TEXT, menu_px(55), menu_y(34), "Opciones", 128, 128, 128);
 	for (i = 0; i < 5; i++) {
-		int y = menu_px(66 + i * 34);
+		int y = menu_y(66 + i * 34);
 		int selected = cursor == i;
 		font_draw(LAYER_TEXT, menu_px(35), y, labels[i], selected ? 0 : 128, 128, selected ? 1 : 128);
 		if (i < 2) {
@@ -233,26 +505,98 @@ void snoot_psp_options_draw(int music_level, int sfx_level, int text_cps, int au
 #endif
 }
 
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || defined(__PROSPERO__) ||                                 \
+    (defined(SCREEN_W) && SCREEN_W >= 1280)
+/* Variantes de FONT.BIN con el nombre a cuerpo del original (gui.rpy:101): 30 px en PS3 (45 * 2/3),
+ * 45 px en PS4/PS5 (font.py). En PC solo existen con perfil HD (--profile ps3/ps4/ps5). */
+enum { NAME_FONT = 2 };
+#endif
+
+/* Window show/hide in the original is Dissolve(.2) (options.rpy:119): box, name and text fade by alpha. Darkening
+ * them instead turned the box into a dark see-through panel over the characters on every scene change. */
+#if defined(__PSP__) || defined(__vita__) || defined(_EE)
+#define DIALOG_FADE_BY_ALPHA 1
+#endif
+#ifdef DIALOG_FADE_BY_ALPHA
+#define DIALOG_TEXT_ALPHA(alpha) img_text_alpha(alpha)
+#else
+#define DIALOG_TEXT_ALPHA(alpha) ((void)0)
+#endif
+
 void snoot_psp_dialog_draw(const TextRun *run, const char *speaker, int r, int g, int b, int fade, int fade_max,
                            int with_text)
 {
 	int named = speaker[0] != 0;
 	Image *box = &dialog[named];
+#ifdef DIALOG_FADE_BY_ALPHA
+	int brightness = 128;
+	int text_fade = fade_max;
+	DIALOG_TEXT_ALPHA(255 * fade / fade_max);
+#else
 	int brightness = 128 * fade / fade_max;
+	int text_fade = fade;
+#endif
 	if (!box->loaded)
 		load_image(named ? "BOX_NAME.IMG" : "BOX_NONE.IMG", box);
 	if (box->loaded)
-		img_draw_ex(box, LAYER_BOX, (SCREEN_W - box->full_w) / 2, SCREEN_H - box->full_h, 0, 64, brightness,
+#ifdef DIALOG_FADE_BY_ALPHA
+		img_draw_ex_alpha_rot(box, LAYER_BOX, (SCREEN_W - box->full_w) / 2, menu_view_bottom() - box->full_h, 0, 64,
+		                      128, 128, 128, 0, 255 * fade / fade_max);
+#else
+		img_draw_ex(box, LAYER_BOX, (SCREEN_W - box->full_w) / 2, menu_view_bottom() - box->full_h, 0, 64, brightness,
 		            brightness, brightness);
-	if (!with_text)
+#endif
+	if (!with_text) {
+		DIALOG_TEXT_ALPHA(255);
 		return;
-	if (named) {
-		font_draw(LAYER_TEXT, menu_px(99) - font_width(speaker) / 2, BOX_Y - menu_px(18), speaker, r * fade / fade_max,
-		          g * fade / fade_max, b * fade / fade_max);
 	}
+	if (named) {
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || defined(__PROSPERO__) ||                                     \
+    (defined(SCREEN_W) && SCREEN_W >= 1280)
+		/* Puertos HD (VN_HD_PORT en engine/app/main.c:41): el color del hablante viene en 0-255 del VNB
+		 * (gui.rpy: color= por personaje, p. ej. Naser #FFB561); el backend lo duplica (escala 0-128 de PS1
+		 * en platforms/sdl/backend_sdl.c), asi que se baja a la mitad para que llegue intacto.
+		 * PSP/Vita/PS2 y el PC sin perfil no cambian. */
+		r = (r + 1) / 2;
+		g = (g + 1) / 2;
+		b = (b + 1) / 2;
+#endif
+#if defined(__PSL1GHT__)
+		/* gui.rpy:145-146: nombre centrado en (395, -85), relativo a la caja. */
+		font_draw_variant(LAYER_TEXT, (SCREEN_W * 395 + 960) / 1920 - font_width_variant(speaker, NAME_FONT) / 2,
+		                  BOX_Y - (SCREEN_H * 85 + 540) / 1080, speaker, NAME_FONT, r * text_fade / fade_max,
+		                  g * text_fade / fade_max, b * text_fade / fade_max);
+#elif defined(__ORBIS__)
+		/* gui.rpy:145-150 y screens.rpy:162-171: nombre centrado en (395, -85) respecto a la caja. */
+		font_draw_variant(LAYER_TEXT, 395 - font_width_variant(speaker, NAME_FONT) / 2, BOX_Y - 85, speaker,
+		                  NAME_FONT, r * text_fade / fade_max, g * text_fade / fade_max, b * text_fade / fade_max);
+#else
+#if defined(__PROSPERO__) || (defined(SCREEN_W) && SCREEN_W >= 1280)
+		/* HD sin macro propia (PC con perfil, PS5): misma fuente (variante 2, gui.rpy:101) y altura
+		 * (gui.rpy:146) que las consolas; PSP/Vita/PS2 y el PC sin perfil siguen con menu_px. */
+		font_draw_variant(LAYER_TEXT, (SCREEN_W * 395 + 960) / 1920 - font_width_variant(speaker, NAME_FONT) / 2,
+		                  BOX_Y - (SCREEN_H * 85 + 540) / 1080, speaker, NAME_FONT, r * text_fade / fade_max,
+		                  g * text_fade / fade_max, b * text_fade / fade_max);
+#else
+		font_draw(LAYER_TEXT, menu_px(99) - font_width(speaker) / 2, BOX_Y - menu_px(18), speaker,
+		          r * text_fade / fade_max, g * text_fade / fade_max, b * text_fade / fade_max);
+#endif
+#endif
+	}
+#if defined(__PSL1GHT__)
+	/* gui.rpy:170-172: margen izquierdo 220 y margen superior 20. */
+	text_draw(run, LAYER_TEXT, (SCREEN_W * 220 + 960) / 1920, BOX_Y + (SCREEN_H * 20 + 540) / 1080, brightness,
+	          brightness, brightness);
+#elif defined(__ORBIS__)
+	/* gui.rpy:170-172 y screens.rpy:173-178: margen izquierdo 220 y superior 20 dentro de la caja. */
+	text_draw(run, LAYER_TEXT, 220, BOX_Y + 20, brightness, brightness, brightness);
+#else
 	text_draw(run, LAYER_TEXT, menu_px(55), BOX_Y + menu_px(5), brightness, brightness, brightness);
+#endif
 	if (fade >= fade_max && text_page_done(run) && ((video_frames() / 20) & 1))
-		video_triangle_down(LAYER_TEXT, menu_px(415), SCREEN_H - menu_px(17), menu_px(7), menu_px(5), 128, 128, 128);
+		video_triangle_down(LAYER_TEXT, menu_px(415), menu_view_bottom() - menu_px(17), menu_px(7), menu_px(5), 128,
+		                    128, 128);
+	DIALOG_TEXT_ALPHA(255);
 }
 
 void snoot_psp_gallery_open(void)
@@ -361,13 +705,16 @@ int snoot_psp_gallery_update(const uint8_t *seen, int count)
 		img_release(&gallery_cover);
 		memset(&gallery_cover, 0, sizeof(gallery_cover));
 		snoot_psp_menu_release();
+#if SNOOT_HD_MENUS
+		hd_gallery_release();
+#endif
 		return 1;
 	}
 	if (!gallery_tabs_count)
 		return 0;
 	n = gallery_tabs[gallery_tab].count;
 	if (gallery_view) {
-		if (touched && ty < SCREEN_H - menu_px(24)) {
+		if (touched && ty < menu_view_bottom() - menu_px(24)) {
 			if (tx < SCREEN_W / 3) step = -1;
 			else if (tx > SCREEN_W * 2 / 3) step = 1;
 			else if (!gallery_animation(gallery_tabs[gallery_tab].index[gallery_cursor])) {
@@ -397,6 +744,113 @@ int snoot_psp_gallery_update(const uint8_t *seen, int count)
 		}
 		return 0;
 	}
+#if SNOOT_HD_MENUS
+	/* Rejilla continua del original (T-969): 4 columnas con scroll que sigue
+	 * al cursor, pestañas + Return, tapa sin borde. El visor sigue siendo el
+	 * nativo de arriba (zoom/pan equivalentes, §8). */
+	if (hd_gallery_ready()) {
+		int n = gallery_tabs[gallery_tab].count;
+		int tx, ty, touched_hd = input_touch(&tx, &ty);
+		int tab_y, tab_sp, total = 0, x, t, lh = font_line_height();
+		const char *names[6];
+		int nt = 0;
+
+		for (t = 0; t < gallery_tabs_count; t++) {
+			names[nt++] = gallery_tabs[t].name;
+			total += font_width(gallery_tabs[t].name);
+		}
+		names[nt++] = "Return";
+		total += font_width("Return");
+		hd_gallery_tab_row(&tab_y, &tab_sp);
+		total += tab_sp * (nt - 1);
+		x = (SCREEN_W - total) / 2;
+		if (touched_hd) {
+			int hx = x;
+
+			for (t = 0; t < nt; t++) {
+				int w = font_width(names[t]);
+
+				if (ty >= tab_y && ty < tab_y + lh && tx >= hx && tx < hx + w) {
+					if (t < gallery_tabs_count) {
+						if (t != gallery_tab) {
+							gallery_tab = t;
+							gallery_cursor = 0;
+#ifdef VN_NATIVE_AUDIO
+							audio_native_ui(0);
+#endif
+						}
+					} else {
+#ifdef VN_NATIVE_AUDIO
+						audio_native_ui(1);
+#endif
+						img_release(&gallery_cover);
+						memset(&gallery_cover, 0, sizeof(gallery_cover));
+						snoot_psp_menu_release();
+						hd_gallery_release();
+						return 1;
+					}
+					return 0;
+				}
+				hx += w + tab_sp;
+			}
+		}
+		if (input_pressed(BTN_L1) || input_pressed(BTN_R1)) {
+			gallery_tab =
+			    (gallery_tab + gallery_tabs_count + (input_pressed(BTN_R1) ? 1 : -1)) %
+			    gallery_tabs_count;
+			gallery_cursor = 0;
+#ifdef VN_NATIVE_AUDIO
+			audio_native_ui(0);
+#endif
+			return 0;
+		}
+		if (touched_hd) {
+			int gx0, gy0, gpx, gpy, tw, th, top, vh, vis, first, k;
+
+			hd_gallery_grid(&gx0, &gy0, &gpx, &gpy);
+			hd_gallery_thumb(&tw, &th);
+			hd_gallery_viewport(&top, &vh, &vis);
+			first = hd_gallery_first_row(n, gallery_cursor);
+			for (k = first * 4; k < n && k < (first + vis) * 4; k++) {
+				int cx = gx0 + (k % 4) * gpx, cy = gy0 + (k / 4 - first) * gpy;
+
+				if (tx >= cx && tx < cx + tw && ty >= cy && ty < cy + th) {
+					gallery_cursor = k;
+					if (gallery_unlocked(seen, count, k)) {
+						gallery_view = 1;
+						gallery_movie_start = video_frames();
+						snoot_psp_menu_release();
+#ifdef VN_NATIVE_AUDIO
+						audio_native_ui(0);
+#endif
+					}
+					return 0;
+				}
+			}
+		}
+		if (input_pressed(BTN_LEFT))
+			gallery_cursor = (gallery_cursor + n - 1) % n;
+		if (input_pressed(BTN_RIGHT))
+			gallery_cursor = (gallery_cursor + 1) % n;
+		if (input_pressed(BTN_UP) || input_pressed(BTN_DOWN)) {
+			int rows = (n + 3) / 4;
+			int row = (gallery_cursor / 4 + rows + (input_pressed(BTN_DOWN) ? 1 : -1)) % rows;
+
+			gallery_cursor = row * 4 + gallery_cursor % 4;
+			if (gallery_cursor >= n)
+				gallery_cursor = n - 1;
+		}
+		if (input_pressed(BTN_CROSS) && gallery_unlocked(seen, count, gallery_cursor)) {
+			gallery_view = 1;
+			gallery_movie_start = video_frames();
+			snoot_psp_menu_release();
+#ifdef VN_NATIVE_AUDIO
+			audio_native_ui(0);
+#endif
+		}
+		return 0;
+	}
+#endif
 	if (input_pressed(BTN_L1) || input_pressed(BTN_R1)) {
 		gallery_tab =
 		    (gallery_tab + gallery_tabs_count + (input_pressed(BTN_R1) ? 1 : -1)) % gallery_tabs_count;
@@ -410,7 +864,7 @@ int snoot_psp_gallery_update(const uint8_t *seen, int count)
 		int t, tab_x = menu_px(12);
 		for (t = 0; t < gallery_tabs_count; t++) {
 			int w = font_width(gallery_tabs[t].name) + menu_px(18);
-			if (ty >= menu_px(8) && ty < menu_px(34) && tx >= tab_x && tx < tab_x + w) {
+			if (ty >= menu_y(8) && ty < menu_y(34) && tx >= tab_x && tx < tab_x + w) {
 				gallery_tab = t;
 				gallery_cursor = 0;
 				#ifdef VN_NATIVE_AUDIO
@@ -423,7 +877,7 @@ int snoot_psp_gallery_update(const uint8_t *seen, int count)
 		{
 			int cell;
 			for (cell = 0; cell < 12 && gallery_cursor / 12 * 12 + cell < n; cell++) {
-				int cx = menu_px(12 + cell % 4 * 116), cy = menu_px(48 + cell / 4 * 69);
+				int cx = menu_px(12 + cell % 4 * 116), cy = menu_y(48 + cell / 4 * 69);
 				if (tx >= cx && tx < cx + menu_px(108) && ty >= cy && ty < cy + menu_px(61)) {
 					gallery_cursor = gallery_cursor / 12 * 12 + cell;
 					touch_open = gallery_unlocked(seen, count, gallery_cursor);
@@ -468,7 +922,7 @@ void snoot_psp_gallery_draw(const uint8_t *seen, int count)
 	char name[24], text[64];
 	int page = gallery_cursor / 12, cell, x = menu_px(12), t, n;
 	if (!gallery_tabs_count) {
-		font_draw(LAYER_TEXT, menu_px(20), menu_px(40), "Faltan los datos de galería", 128, 128, 128);
+		font_draw(LAYER_TEXT, menu_px(20), menu_y(40), "Faltan los datos de galería", 128, 128, 128);
 		return;
 	}
 	n = gallery_tabs[gallery_tab].count;
@@ -499,9 +953,9 @@ void snoot_psp_gallery_draw(const uint8_t *seen, int count)
 					gallery_movie_item = gallery_movie_frame = -1;
 				}
 			}
-			video_rect(LAYER_BG, 0, 0, SCREEN_W, SCREEN_H, 0, 0, 0, 0);
+			video_rect(LAYER_BG, 0, MENU_VIEW_Y, SCREEN_W, MENU_VIEW_H, 0, 0, 0, 0);
 			if (gallery_movie_image.loaded)
-				img_draw(&gallery_movie_image, LAYER_BOX, 0, 0);
+				img_draw(&gallery_movie_image, LAYER_BOX, 0, MENU_VIEW_Y);
 		} else if (gallery_zoom) {
 			const Image *image;
 			int dx, dy, cx, cy;
@@ -511,22 +965,22 @@ void snoot_psp_gallery_draw(const uint8_t *seen, int count)
 			if (!image)
 				return;
 			cx = (SCREEN_W - image->full_w) / 2;
-			cy = (SCREEN_H - menu_px(24) - image->full_h) / 2;
+			cy = MENU_VIEW_Y + (MENU_VIEW_H - menu_px(24) - image->full_h) / 2;
 			dx = cx + gallery_pan_x;
 			dy = cy + gallery_pan_y;
 			if (image->full_w <= SCREEN_W)
 				dx = cx;
 			else
 				dx = dx > 0 ? 0 : dx < SCREEN_W - image->full_w ? SCREEN_W - image->full_w : dx;
-			if (image->full_h <= SCREEN_H - menu_px(24))
+			if (image->full_h <= MENU_VIEW_H - menu_px(24))
 				dy = cy;
 			else
-				dy = dy > 0 ? 0 : dy < SCREEN_H - menu_px(24) - image->full_h
-				                  ? SCREEN_H - menu_px(24) - image->full_h
+				dy = dy > MENU_VIEW_Y ? MENU_VIEW_Y : dy < MENU_VIEW_Y + MENU_VIEW_H - menu_px(24) - image->full_h
+				                  ? MENU_VIEW_Y + MENU_VIEW_H - menu_px(24) - image->full_h
 				                  : dy;
 			gallery_pan_x = dx - cx;
 			gallery_pan_y = dy - cy;
-			video_rect(LAYER_BG, 0, 0, SCREEN_W, SCREEN_H, 0, 0, 0, 0);
+			video_rect(LAYER_BG, 0, MENU_VIEW_Y, SCREEN_W, MENU_VIEW_H, 0, 0, 0, 0);
 			if (image->big)
 				img_draw_big(image, LAYER_BOX, dx, dy);
 			else
@@ -536,30 +990,61 @@ void snoot_psp_gallery_draw(const uint8_t *seen, int count)
 			snoot_psp_menu_draw(name);
 		}
 		snprintf(text, sizeof(text), "%s   %d/%d", gallery_tabs[gallery_tab].name, gallery_cursor + 1, n);
-		font_draw(LAYER_DEBUG, menu_px(8), SCREEN_H - font_line_height() - menu_px(3), text, 128, 128, 128);
+		font_draw(LAYER_DEBUG, menu_px(8), menu_view_bottom() - font_line_height() - menu_px(3), text, 128, 128,
+		          128);
 		if (animation)
-			font_draw(LAYER_DEBUG, menu_px(155), SCREEN_H - font_line_height() - menu_px(3),
+			font_draw(LAYER_DEBUG, menu_px(155), menu_view_bottom() - font_line_height() - menu_px(3),
 			          "Reproduccion automatica  O volver", 128, 128,
 			          128);
 		else
-			font_draw(LAYER_DEBUG, menu_px(155), SCREEN_H - font_line_height() - menu_px(3),
+			font_draw(LAYER_DEBUG, menu_px(155), menu_view_bottom() - font_line_height() - menu_px(3),
 			          gallery_zoom ? "Cruceta mover  [] reducir  O volver"
 			                       : "< > cambiar  [] ampliar  O volver",
 			          128, 128, 128);
-		video_rect(LAYER_TEXT, 0, SCREEN_H - menu_px(24), SCREEN_W, menu_px(24), 0, 0, 0, 0);
+		video_rect(LAYER_TEXT, 0, menu_view_bottom() - menu_px(24), SCREEN_W, menu_px(24), 0, 0, 0, 0);
 		return;
 	}
+#if SNOOT_HD_MENUS
+	/* Rejilla continua del original (T-969): pestañas + Return, celdas
+	 * 432x243 con tapa y scroll que sigue al cursor. */
+	if (hd_gallery_ready()) {
+		const char *names[6];
+		int nt = 0, gx0, gy0, gpx, gpy, tw, th, vis, first, rows, k;
+
+		for (t = 0; t < gallery_tabs_count; t++)
+			names[nt++] = gallery_tabs[t].name;
+		names[nt++] = "Return";
+		hd_gallery_draw_tabs(names, nt, gallery_tab);
+		hd_gallery_thumb(&tw, &th);
+		hd_gallery_grid(&gx0, &gy0, &gpx, &gpy);
+		hd_gallery_viewport(&nt, &nt, &vis); /* nt ya consumido: solo importa vis */
+		first = hd_gallery_first_row(n, gallery_cursor);
+		rows = (n + 3) / 4;
+		for (k = first * 4; k < n && k < (first + vis) * 4; k++)
+			hd_gallery_draw_cell(gx0 + (k % 4) * gpx, gy0 + (k / 4 - first) * gpy,
+			                     gallery_tabs[gallery_tab].index[k],
+			                     !gallery_unlocked(seen, count, k), k == gallery_cursor);
+		{
+			int sx, sy, sw, sh;
+
+			hd_gallery_scrollbar(rows, first, vis, &sx, &sy, &sw, &sh);
+			if (sw > 0)
+				video_rect(LAYER_TEXT, sx, sy, sw, sh, 112, 137, 255, 0);
+		}
+		return;
+	}
+#endif
 	snprintf(name, sizeof(name), "G%02d%02d", gallery_tab, page);
 	snoot_psp_menu_draw(name);
 	for (t = 0; t < gallery_tabs_count; t++) {
-		font_draw(LAYER_TEXT, x, menu_px(16), gallery_tabs[t].name, t == gallery_tab ? 0 : 128, 128,
+		font_draw(LAYER_TEXT, x, menu_y(16), gallery_tabs[t].name, t == gallery_tab ? 0 : 128, 128,
 		          t == gallery_tab ? 1 : 128);
 		x += font_width(gallery_tabs[t].name) + menu_px(18);
 	}
 	if (!gallery_cover.loaded)
 		load_image("GLOCK.IMG", &gallery_cover);
 	for (cell = 0; cell < 12 && page * 12 + cell < n; cell++) {
-		int cx = menu_px(12 + cell % 4 * 116), cy = menu_px(48 + cell / 4 * 69);
+		int cx = menu_px(12 + cell % 4 * 116), cy = menu_y(48 + cell / 4 * 69);
 		if (!gallery_unlocked(seen, count, page * 12 + cell)) {
 			img_draw(&gallery_cover, LAYER_TEXT, cx, cy);
 			video_rect(LAYER_TEXT, cx, cy, menu_px(108), menu_px(61), 0, 0, 0, 0);
@@ -573,9 +1058,11 @@ void snoot_psp_gallery_draw(const uint8_t *seen, int count)
 		}
 	}
 	snprintf(text, sizeof(text), "%d / %d", page + 1, (n + 11) / 12);
-	font_draw(LAYER_TEXT, menu_px(12), SCREEN_H - font_line_height() - menu_px(3), "L/R: categoría", 128, 128, 128);
-	font_draw(LAYER_TEXT, menu_px(220), SCREEN_H - font_line_height() - menu_px(3), text, 128, 128, 128);
-	font_draw(LAYER_TEXT, menu_px(330), SCREEN_H - font_line_height() - menu_px(3), "X abrir  O volver", 128, 128,
+	font_draw(LAYER_TEXT, menu_px(12), menu_view_bottom() - font_line_height() - menu_px(3), "L/R: categoría", 128,
+	          128, 128);
+	font_draw(LAYER_TEXT, menu_px(220), menu_view_bottom() - font_line_height() - menu_px(3), text, 128, 128, 128);
+	font_draw(LAYER_TEXT, menu_px(330), menu_view_bottom() - font_line_height() - menu_px(3), "X abrir  O volver", 128,
+	          128,
 	          128);
 }
 #endif

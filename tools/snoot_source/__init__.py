@@ -1,1 +1,1 @@
-"""Generación de recursos para el port nativo de Snoot Game para PS Vita."""
+"""Exportación PSP desde el fuente original de Snoot Game."""

@@ -8,6 +8,13 @@
 #include <pspctrl.h>
 static SceCtrlData psp_pad;
 #endif
+#if defined(_EE)
+#include <libpad.h>
+#include <loadfile.h>
+static struct padButtonStatus ps2_pad;
+static unsigned char ps2_pad_buffer[256] __attribute__((aligned(64)));
+static int ps2_pad_open;
+#endif
 
 volatile uint32_t autotest_autoplay, autotest_quit;
 static volatile uint32_t autotest_shot;
@@ -18,7 +25,7 @@ static uint16_t cur, prev;
 static int shot_pending;
 static int touch_x, touch_y, touch_hit;
 static int finger_down;
-#if SDL_TARGET_HAS_JOYSTICK
+#if SDL_TARGET_HAS_JOYSTICK || defined(__PSL1GHT__)
 static SDL_Joystick *joystick;
 #elif SDL_TARGET_HAS_GAME_CONTROLLER
 static SDL_GameController *controller;
@@ -60,7 +67,33 @@ void input_init(int card)
 	sceCtrlSetSamplingCycle(0);
 	sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG);
 #endif
-#if SDL_TARGET_HAS_JOYSTICK
+#if defined(_EE)
+	int sio_result, padman_result, pad_init_result = 0, pad_open_result = 0;
+	sio_result = SifLoadModule("rom0:SIO2MAN", 0, NULL);
+	padman_result = sio_result >= 0 ? SifLoadModule("rom0:PADMAN", 0, NULL) : -1;
+	printf("input: PS2 SIO2MAN=%d PADMAN=%d\n", sio_result, padman_result);
+	fflush(stdout);
+	if (sio_result >= 0) {
+		/* La memory card (mc0:, usada por save.c) cuelga del mismo SIO2MAN que el mando. */
+		int mcman_result = SifLoadModule("rom0:MCMAN", 0, NULL);
+		int mcserv_result = mcman_result >= 0 ? SifLoadModule("rom0:MCSERV", 0, NULL) : -1;
+		printf("input: PS2 MCMAN=%d MCSERV=%d\n", mcman_result, mcserv_result);
+		fflush(stdout);
+	}
+	if (padman_result >= 0)
+		pad_init_result = padInit(0);
+	printf("input: PS2 padInit=%d\n", pad_init_result);
+	fflush(stdout);
+	if (pad_init_result == 1)
+		pad_open_result = padPortOpen(0, 0, ps2_pad_buffer);
+	printf("input: PS2 padPortOpen=%d\n", pad_open_result);
+	fflush(stdout);
+	if (pad_open_result != 0) {
+		ps2_pad_open = 1;
+		padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_UNLOCK);
+	}
+#endif
+#if SDL_TARGET_HAS_JOYSTICK || defined(__PSL1GHT__)
 	if (SDL_NumJoysticks() > 0)
 		joystick = SDL_JoystickOpen(0);
 #elif SDL_TARGET_HAS_GAME_CONTROLLER
@@ -76,13 +109,55 @@ void input_set_script(const uint8_t *p, int n)
 	frame = 0;
 	memset(done, 0, sizeof(done));
 }
+#if defined(__PSL1GHT__) && defined(VN_TRACE)
+extern void ps3_trace_mark(const char *stage);
+#endif
+
 void input_update(void)
 {
 	SDL_Event e;
 	const Uint8 *k;
 	int i;
+#if defined(__PSL1GHT__) && defined(VN_TRACE)
+	ps3_trace_mark("input_update enter");
+#endif
 	prev = cur;
 	cur = 0;
+#if defined(_EE)
+	if (ps2_pad_open && padGetState(0, 0) == PAD_STATE_STABLE && padRead(0, 0, &ps2_pad)) {
+		unsigned short released = ps2_pad.btns; /* libpad entrega los botones en activo-bajo */
+#define PS2_PAD_BUTTON(button, bit)                                                                                    \
+		if (!(released & (button)))                                                                                     \
+			cur |= (bit)
+		PS2_PAD_BUTTON(PAD_SELECT, BTN_SELECT);
+		PS2_PAD_BUTTON(PAD_START, BTN_START);
+		PS2_PAD_BUTTON(PAD_UP, BTN_UP);
+		PS2_PAD_BUTTON(PAD_RIGHT, BTN_RIGHT);
+		PS2_PAD_BUTTON(PAD_DOWN, BTN_DOWN);
+		PS2_PAD_BUTTON(PAD_LEFT, BTN_LEFT);
+		PS2_PAD_BUTTON(PAD_L2, BTN_L2);
+		PS2_PAD_BUTTON(PAD_R2, BTN_R2);
+		PS2_PAD_BUTTON(PAD_L1, BTN_L1);
+		PS2_PAD_BUTTON(PAD_R1, BTN_R1);
+		PS2_PAD_BUTTON(PAD_TRIANGLE, BTN_TRIANGLE);
+		PS2_PAD_BUTTON(PAD_CIRCLE, BTN_CIRCLE);
+		PS2_PAD_BUTTON(PAD_CROSS, BTN_CROSS);
+		PS2_PAD_BUTTON(PAD_SQUARE, BTN_SQUARE);
+#undef PS2_PAD_BUTTON
+		/* La palanca solo trae datos en modo analogico (tipo 7). En digital llega a 0 y se leia como
+		 * arriba+izquierda pulsados siempre: el cursor del titulo saltaba y "izquierda" nunca se detectaba. */
+		if ((ps2_pad.mode >> 4) == 0x7) {
+			if (ps2_pad.ljoy_h < 80)
+				cur |= BTN_LEFT;
+			if (ps2_pad.ljoy_h > 176)
+				cur |= BTN_RIGHT;
+			if (ps2_pad.ljoy_v < 80)
+				cur |= BTN_UP;
+			if (ps2_pad.ljoy_v > 176)
+				cur |= BTN_DOWN;
+		}
+	}
+#endif
 #if defined(__PSP__)
 	if (sceCtrlPeekBufferPositive(&psp_pad, 1) > 0) {
 		cur = (uint16_t)(psp_pad.Buttons & (PSP_CTRL_SELECT | PSP_CTRL_START | PSP_CTRL_UP | PSP_CTRL_RIGHT |
@@ -146,12 +221,90 @@ void input_update(void)
 	KEY(SDLK_F1, BTN_START);
 	KEY(SDLK_F2, BTN_SELECT);
 #undef KEY
-#if SDL_TARGET_HAS_JOYSTICK
+#if SDL_TARGET_HAS_JOYSTICK || defined(__PSL1GHT__)
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || defined(__PROSPERO__)
+#if defined(__PSL1GHT__)
+	/* PSL1GHT actualiza el recuento al sondear, sin emitir eventos de hotplug ni retirar attached. */
+#else
+	/* orbis-ports/SDL2 rama orbis-2.32, src/joystick/orbis/SDL_sysjoystick.c:31-37, y ps5-payload-dev/SDL
+	 * rama release-2.30.x-ps5, src/joystick/ps5/SDL_ps5joystick.c:301-330 (Detect en cada Update): el mando
+	 * que se duerme o desconecta reporta todo soltado en la misma sesion y vuelve sin reabrir; el sondeo
+	 * previo al recuento abre el mando que aparece tarde y retira el handle que dejo de estar
+	 * conectado. */
+#endif
+	SDL_JoystickUpdate();
+	{
+		int connected = SDL_NumJoysticks();
+		if (joystick && (!connected || !SDL_JoystickGetAttached(joystick))) {
+			SDL_JoystickClose(joystick);
+			joystick = NULL;
+		}
+		if (!joystick && connected > 0)
+			joystick = SDL_JoystickOpen(0);
+	}
+#endif
 	if (joystick) {
+#if !defined(__PSL1GHT__) && !defined(__ORBIS__) && !defined(__PROSPERO__)
 		SDL_JoystickUpdate();
+#endif
 #define JOY(button, bit)                                                                                               \
 	if (SDL_JoystickGetButton(joystick, button))                                                                   \
 	cur |= (bit)
+#if defined(__PSL1GHT__)
+		/* SDL_PSL1GHT b81fbad: src/joystick/psl1ght/SDL_sysjoystick.c:226-244.
+		 * SDL_gamecontrollerdb.h:822 confirma el mismo mapeo; aqui se leen los 16 botones directamente. */
+		JOY(0, BTN_LEFT);
+		JOY(1, BTN_DOWN);
+		JOY(2, BTN_RIGHT);
+		JOY(3, BTN_UP);
+		JOY(4, BTN_START);
+		JOY(5, BTN_R3);
+		JOY(6, BTN_L3);
+		JOY(7, BTN_SELECT);
+		JOY(8, BTN_SQUARE);
+		JOY(9, BTN_CROSS);
+		JOY(10, BTN_CIRCLE);
+		JOY(11, BTN_TRIANGLE);
+		JOY(12, BTN_R1);
+		JOY(13, BTN_L1);
+		JOY(14, BTN_R2);
+		JOY(15, BTN_L2);
+#elif defined(__ORBIS__)
+		/* DualShock 4 en orbis-ports/SDL2 rama orbis-2.32, src/joystick/orbis/SDL_sysjoystick.c:39-45
+		 * (disposicion) y :77-90 (tabla orbis_button_map): botones 0 Cruz, 1 Circulo, 2 Cuadrado,
+		 * 3 Triangulo, 4 L1, 5 R1, 6 L3, 7 R3, 8 Options, 9 clic del panel tactil y 10/11 L2/R2
+		 * digitales; la cruceta es el hat 0 (Share y PS los reserva el sistema). */
+		JOY(0, BTN_CROSS);
+		JOY(1, BTN_CIRCLE);
+		JOY(2, BTN_SQUARE);
+		JOY(3, BTN_TRIANGLE);
+		JOY(4, BTN_L1);
+		JOY(5, BTN_R1);
+		JOY(6, BTN_L3);
+		JOY(7, BTN_R3);
+		JOY(8, BTN_START);
+		JOY(9, BTN_SELECT);
+		JOY(10, BTN_L2);
+		JOY(11, BTN_R2);
+#elif defined(__PROSPERO__)
+		/* DualSense en ps5-payload-dev/SDL rama release-2.30.x-ps5,
+		 * src/joystick/ps5/SDL_ps5joystick.c:88-105 (disposicion y tabla btn_map): botones 0 Cruz,
+		 * 1 Circulo, 2 Cuadrado, 3 Triangulo, 4 panel tactil, 6 Options, 7 L3, 8 R3, 9 L1, 10 R1,
+		 * 15 L2 y 16 R2; la cruceta es el hat 0 (272-287). SELECT no existe en el mando
+		 * (btn_map[5] = -1, SDL_ps5joystick.c:94): va al clic del panel tactil. */
+		JOY(0, BTN_CROSS);
+		JOY(1, BTN_CIRCLE);
+		JOY(2, BTN_SQUARE);
+		JOY(3, BTN_TRIANGLE);
+		JOY(4, BTN_SELECT);
+		JOY(6, BTN_START);
+		JOY(7, BTN_L3);
+		JOY(8, BTN_R3);
+		JOY(9, BTN_L1);
+		JOY(10, BTN_R1);
+		JOY(15, BTN_L2);
+		JOY(16, BTN_R2);
+#else
 		JOY(0, BTN_CROSS);
 		JOY(1, BTN_CIRCLE);
 		JOY(2, BTN_SQUARE);
@@ -166,7 +319,22 @@ void input_update(void)
 		JOY(17, BTN_SELECT);
 		JOY(18, BTN_L2);
 		JOY(19, BTN_R2);
+#endif
 #undef JOY
+#if defined(__ORBIS__) || defined(__PROSPERO__)
+		/* La cruceta del DualShock 4 / DualSense llega como hat 0, no como botones. */
+		{
+			Uint8 hat = SDL_JoystickGetHat(joystick, 0);
+			if (hat & SDL_HAT_UP)
+				cur |= BTN_UP;
+			if (hat & SDL_HAT_RIGHT)
+				cur |= BTN_RIGHT;
+			if (hat & SDL_HAT_DOWN)
+				cur |= BTN_DOWN;
+			if (hat & SDL_HAT_LEFT)
+				cur |= BTN_LEFT;
+		}
+#endif
 		if (SDL_JoystickGetAxis(joystick, 0) < -16000)
 			cur |= BTN_LEFT;
 		if (SDL_JoystickGetAxis(joystick, 0) > 16000)
@@ -238,8 +406,14 @@ void input_update(void)
 		 * salir para no perder lo que el motor ya dijo. (Medido en Vita el 2026-10-30: no explica el log mudo de
 		 * T-643, porque ahi el proceso cae antes de llegar a este punto.) */
 		fflush(stdout);
+#if defined(__PSL1GHT__) && defined(VN_TRACE)
+		ps3_trace_mark("input_update quit");
+#endif
 		exit(0);
 	}
+#if defined(__PSL1GHT__) && defined(VN_TRACE)
+	ps3_trace_mark("input_update leave");
+#endif
 }
 int input_down(uint16_t m)
 {
@@ -281,7 +455,7 @@ int input_stick_x(void)
 	int value = (int)psp_pad.Lx - 128;
 	return value < -16 || value > 16 ? (value < -127 ? -127 : value) : 0;
 #endif
-#if SDL_TARGET_HAS_GAME_CONTROLLER
+#if SDL_TARGET_HAS_GAME_CONTROLLER && !defined(__PSL1GHT__)
 	if (controller) {
 		SDL_GameControllerUpdate();
 		int v = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX);
@@ -299,7 +473,7 @@ int input_stick_x(void)
 			return 32;
 	}
 #endif
-#if SDL_TARGET_HAS_JOYSTICK
+#if SDL_TARGET_HAS_JOYSTICK || defined(__PSL1GHT__)
 	if (joystick) {
 		SDL_JoystickUpdate();
 		int v = SDL_JoystickGetAxis(joystick, 0);
@@ -326,7 +500,7 @@ int input_stick_y(void)
 	int value = (int)psp_pad.Ly - 128;
 	return value < -16 || value > 16 ? (value < -127 ? -127 : value) : 0;
 #endif
-#if SDL_TARGET_HAS_GAME_CONTROLLER
+#if SDL_TARGET_HAS_GAME_CONTROLLER && !defined(__PSL1GHT__)
 	if (controller) {
 		SDL_GameControllerUpdate();
 		int v = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY);
@@ -344,7 +518,7 @@ int input_stick_y(void)
 			return 32;
 	}
 #endif
-#if SDL_TARGET_HAS_JOYSTICK
+#if SDL_TARGET_HAS_JOYSTICK || defined(__PSL1GHT__)
 	if (joystick) {
 		SDL_JoystickUpdate();
 		int v = SDL_JoystickGetAxis(joystick, 1);

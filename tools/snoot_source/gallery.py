@@ -1,4 +1,4 @@
-"""Galería Vita: categorías, cubiertas y miniaturas desde los recursos originales."""
+"""Galería PSP: categorías, cubiertas y miniaturas desde los recursos originales."""
 from concurrent.futures import ProcessPoolExecutor
 from fractions import Fraction
 import hashlib
@@ -19,7 +19,13 @@ LABELS = {"CG": "CG", "Animations": "Animaciones", "Lewd": "Adicionales",
 SCALE = PROFILE.view[0] / 480
 VIEW = PROFILE.view
 MOVIE_SIZE = (VIEW[0], round(VIEW[0] * 9 / 16))
-THUMB = (round(108 * SCALE), round(61 * SCALE))
+if PROFILE.true_color:
+    # HD (T-969): miniatura exacta del original con el zoom 0.95 ya aplicado
+    # (cg_gallery.rpy:8-9 y transform zoom: 410x230 a 1080p, 273x153 a 720p,
+    # medido en tests/reference) porque el renderer no escala.
+    THUMB = (VIEW[0] * 21375 // 100000, VIEW[1] * 21375 // 100000)
+else:
+    THUMB = (round(108 * SCALE), round(61 * SCALE))
 MOVIE_FPS = Fraction(24000, 1001)
 
 
@@ -36,7 +42,7 @@ def movie_frame_lengths(count: int) -> list[int]:
 
 
 def extract_movie(path: str, item: int, duration: float, output: Path) -> list[str]:
-    """Prepara cuadros de vídeo para el runtime Vita, que recibe imágenes ya decodificadas."""
+    """Prepara cuadros completos a 23.976 fps para no decodificar VP9 en el MIPS de PSP."""
     ffmpeg = shutil.which("ffmpeg") or str(Path.home() / "AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe")
     count = movie_frame_count(duration)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(GAME / path), "-an", "-vf",
@@ -85,6 +91,10 @@ def build(meta: dict, output: Path, table, reuse=False) -> dict:
     tabs = [tab for tab in tabs if tab["entries"]]
     movies = [(i, entry["movie"]) for i, entry in enumerate(entries) if entry.get("movie")]
     expected = [f"GV{i:03d}.IMG" for i in range(len(entries))] + ["GLOCK.IMG"]
+    if PROFILE.true_color:
+        # HD (T-969): una miniatura por ítem para la rejilla continua (el
+        # renderer no escala: GT###.IMG ya mide 432x243/288x162).
+        expected += [f"GT{i:03d}.IMG" for i in range(len(entries))]
     expected += [f"G{t:02d}{p:02d}.IMG" for t, tab in enumerate(tabs)
                  for p in range((len(tab["entries"]) + 11) // 12)]
     for item, movie in movies:
@@ -111,6 +121,9 @@ def build(meta: dict, output: Path, table, reuse=False) -> dict:
             tasks.append((i, render.expand(table, meta["images"][ident]["recipe"]), str(output)))
         with ProcessPoolExecutor(max_workers=4) as pool:
             thumbs = dict(pool.map(make_view, tasks))
+        if PROFILE.true_color:
+            for i, thumb in thumbs.items():
+                (output / f"GT{i:03d}.IMG").write_bytes(encode(thumb, 1, thumb.size))
         with Image.open(sources[0]) as image:
             base = image.convert("RGBA").resize(VIEW, Image.Resampling.LANCZOS)
         with Image.open(sources[1]) as image:
@@ -147,5 +160,9 @@ def build(meta: dict, output: Path, table, reuse=False) -> dict:
     for path in output.glob("G????.IMG"):
         if path.stem[1:].isdigit() and path.name not in expected:
             path.unlink()
+    if PROFILE.true_color:
+        for path in output.glob("GT???.IMG"):
+            if path.name not in expected:
+                path.unlink()
     previous.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest

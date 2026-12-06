@@ -28,7 +28,11 @@ int font_load(const uint8_t *file, int size)
 {
 	int table_end, atlas_off, rec, i;
 	unsigned aw, ah;
+#if defined(VN_FONT_VARIANTS)
+	static Glyph table[1024];
+#else
 	static Glyph table[512];
+#endif
 	int fnt2;
 
 	if (size < 12)
@@ -39,7 +43,11 @@ int font_load(const uint8_t *file, int size)
 	line_h = file[4];
 	ascent = file[5];
 	glyph_count = rd16(file + 6);
+#if defined(VN_FONT_VARIANTS)
+	if (glyph_count > 1024)
+#else
 	if (glyph_count > 512)
+#endif
 		return -1;
 	if (fnt2) {
 		aw = rd16(file + 8);
@@ -90,6 +98,31 @@ int font_line_height(void)
 	return line_h;
 }
 
+#if defined(VN_FONT_VARIANTS)
+/* Los atlas con variantes (perfil ps3) guardan 2 variantes mas por caracter, separadas con clave cp*256+variante. */
+static const Glyph *find_variant_glyph(uint32_t cp, int variant)
+{
+	int lo = 0, hi = glyph_count - 1;
+	uint32_t key = cp * 256 + (unsigned)variant;
+
+	while (lo <= hi) {
+		int mid = (lo + hi) / 2;
+		uint32_t k = glyphs[mid].cp * 256 + glyphs[mid].style;
+		if (k == key)
+			return &glyphs[mid];
+		if (k < key)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return variant ? find_variant_glyph(cp, 0) : 0;
+}
+
+static const Glyph *find_glyph(uint32_t cp, int style)
+{
+	return find_variant_glyph(cp, style == 1 ? 1 : 0);
+}
+#else
 static const Glyph *find_glyph(uint32_t cp, int style)
 {
 	int lo = 0, hi = glyph_count - 1;
@@ -107,6 +140,7 @@ static const Glyph *find_glyph(uint32_t cp, int style)
 	}
 	return (style == 1) ? find_glyph(cp, 0) : 0;
 }
+#endif
 
 /* Decodifica un caracter UTF-8 y avanza el puntero */
 static uint32_t utf8_next(const char **pp)
@@ -178,6 +212,38 @@ int font_width(const char *utf8)
 	}
 	return w;
 }
+
+#if defined(VN_FONT_VARIANTS)
+/* Etiquetas de una linea: variantes rasterizadas en el mismo atlas, sin cambiar su textura. */
+void font_draw_variant(int layer, int x, int y, const char *utf8, int variant, int r, int g, int b)
+{
+	const char *p = utf8;
+
+	while (*p && *p != '\n') {
+		const Glyph *gl = find_variant_glyph(utf8_next(&p), variant);
+
+		if (!gl)
+			continue;
+		add_glyph(layer, x, y, gl, r, g, b);
+		x += gl->adv;
+	}
+	vn_ops->glyphs_end(layer);
+}
+
+int font_width_variant(const char *utf8, int variant)
+{
+	const char *p = utf8;
+	int width = 0;
+
+	while (*p && *p != '\n') {
+		const Glyph *gl = find_variant_glyph(utf8_next(&p), variant);
+
+		if (gl)
+			width += gl->adv;
+	}
+	return width;
+}
+#endif
 
 /* ---------------------------------------------------------------- maquina de escribir */
 static int default_cps = TEXT_DEFAULT_CPS;

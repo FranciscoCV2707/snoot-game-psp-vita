@@ -23,6 +23,35 @@ const char *const game_text[T_COUNT] = {
 	[T_CONFIRM_OVERWRITE] = "¿Sobrescribir esta ranura?",
 	[T_YES] = "Sí",
 	[T_NO] = "No",
+#if VN_HD_TEXT
+	[T_CONFIRM_LOAD] = "¿Cargar esta partida? Lo no guardado se perderá.",
+	[T_CONFIRM_DELETE] = "¿Borrar la partida %02d?",
+	[T_DELETED] = "Partida borrada.",
+	/* Pestañas de la galería en el español del original (tl/es/screens.rpy:47-56
+	 * y :170-171: Animations→Animado, Lewd→Lascivo, Fullbody→Cuerpo,
+	 * Backgrounds→Fondos, Return→Volver; CG no se traduce). */
+	[T_GALLERY_TAB_CG] = "CG",
+	[T_GALLERY_TAB_ANIM] = "Animado",
+	[T_GALLERY_TAB_LEWD] = "Lascivo",
+	[T_GALLERY_TAB_FULL] = "Cuerpo",
+	[T_GALLERY_TAB_BG] = "Fondos",
+	[T_GALLERY_TAB_RETURN] = "Volver",
+	/* Ayuda del mando en el español del original (tl/es/screens.rpy:382-383,
+	 * :398-399, :422-423 y :494-495; el resto sigue su estilo). */
+	[T_HELP_TITLE] = "Ayuda",
+	[T_HELP_ADVANCE] = "Avanza el diálogo y activa la interfaz.",
+	[T_HELP_NAVIGATE] = "Navega por la interfaz.",
+	[T_HELP_PAUSE] = "Accede al menú del juego.",
+	[T_HELP_SKIP] = "Activa el salto de diálogo.",
+	[T_HELP_BACK] = "Vuelve atrás.",
+	[T_HELP_DELETE] = "Borra la ranura seleccionada.",
+	[T_HELP_PAGE] = "Cambia de página.",
+	[T_SKIP_TEXT] = "Saltando",
+	/* Estilo del menú Epílogo en el español del original (tl/es/screens.rpy:929-933). */
+	[T_STYLE_MENU] = "Estilo del menú",
+	[T_STYLE_ORIGINAL] = "Original",
+	[T_STYLE_EPILOGUE] = "Epílogo",
+#endif
 	[T_SAVING] = "Guardando...\nNo retires la memory card.",
 	[T_SAVING_PROGRESS] = "Guardando progreso...",
 	[T_SAVING_OPTIONS] = "Guardando opciones...",
@@ -54,8 +83,12 @@ const char *const game_text[T_COUNT] = {
 	[T_SKIPPING] = ">> Saltando",
 	[T_BOOT_TITLE] = "Snoot Game",
 	[T_BOOT_AUTHOR] = "por Cavemanon",
-#if defined(VN_VITA_NATIVE_MENU)
+#if defined(__PSL1GHT__)
+	[T_BOOT_PORT] = "Port de PS3 hecho por Pako Tako",
+#elif defined(VN_VITA_NATIVE_MENU)
 	[T_BOOT_PORT] = "Port de Vita hecho por Pako Tako",
+#elif defined(VN_PS2_NATIVE_MENU)
+	[T_BOOT_PORT] = "Port de PS2 hecho por Pako Tako",
 #elif defined(VN_PSP_NATIVE_MENU)
 	[T_BOOT_PORT] = "Port de PSP hecho por Pako Tako",
 #else

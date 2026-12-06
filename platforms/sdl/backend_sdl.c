@@ -93,7 +93,12 @@ static void font_upload(const uint8_t *src, int w, int h)
 	for (y = 0; y < h; y++)
 		for (x = 0; x < w; x++) {
 			int i = y * w + x, byte = src[i / 2], a = (i & 1) ? byte >> 4 : byte & 15;
-			pixels[i] = ((uint32_t)(a * 17) << 24) | 0x00ffffffu;
+#if defined(_EE)
+			a = (a * 128 + 7) / 15;
+#else
+			a *= 17;
+#endif
+			pixels[i] = ((uint32_t)a << 24) | 0x00ffffffu;
 		}
 	s = SDL_CreateRGBSurfaceWithFormatFrom(pixels, w, h, 32, w * 4, SDL_PIXELFORMAT_RGBA32);
 	t = s ? SDL_CreateTextureFromSurface(sdl_renderer(), s) : NULL;
@@ -103,11 +108,17 @@ static void font_upload(const uint8_t *src, int w, int h)
 	sdl_set_font(t);
 #endif
 }
+static int text_alpha = 255;
+
+void img_text_alpha(int alpha)
+{
+	text_alpha = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
+}
 static void draw_glyph(int l, int x, int y, int u, int v, int w, int h, int r, int g, int b)
 {
 	SDL_Texture *t = sdl_font_texture();
 	if (t)
-		sdl_draw_texture(t, l, x, y, w, h, u, v, w, h, r * 2, g * 2, b * 2, 1, 0, 64, 0, 0, 255);
+		sdl_draw_texture(t, l, x, y, w, h, u, v, w, h, r * 2, g * 2, b * 2, 1, 0, 64, 0, 0, text_alpha);
 	else
 		video_rect(l, x, y, w, h, r, g, b, 0);
 }

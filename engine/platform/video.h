@@ -38,12 +38,16 @@
 
 /* Todo lo que estaba escrito en pixel de PS1 se expresa ahora como fraction de la pantalla, de forma que con el
  * perfil de PS1 el resultado sea el mismo numero de siempre: la caja ocupa el 30 % del alto (72 px -> fila 168). */
-#if defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
+#if defined(VN_PS2_NATIVE_MENU)
+#define BOX_H (VIEW_H * 278 / 1080) /* gui.textbox_height del original dentro de la vista 16:9 */
+#define BOX_Y (VIEW_Y + VIEW_H - BOX_H)
+#elif defined(VN_PSP_NATIVE_MENU) || defined(VN_VITA_NATIVE_MENU)
 #define BOX_H (SCREEN_H * 278 / 1080) /* gui.textbox_height del original */
+#define BOX_Y (SCREEN_H - BOX_H)
 #else
 #define BOX_H (SCREEN_H * 3 / 10)
-#endif
 #define BOX_Y (SCREEN_H - BOX_H)
+#endif
 
 /* Capas: 0 se dibuja al final (al frente). Dentro de una capa, lo agregado despues se dibuja antes. */
 #define LAYER_DEBUG   0

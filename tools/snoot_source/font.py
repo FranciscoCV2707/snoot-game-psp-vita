@@ -1,10 +1,10 @@
-"""Genera FONT.BIN para Vita: atlas de fuente de 4 bits (16 niveles de gris) para el motor.
+"""Genera FONT.BIN para PSP: atlas de fuente de 4 bits (16 niveles de gris) para el motor.
 
 Los glifos salen de las cadenas de TEXT_ES.BIN (todo lo que el juego puede mostrar) mas el ASCII imprimible y los
 nombres de hablantes. Cada glifo existe en estilo normal y cursiva (inclinada). El motor suma el color al fondo con
 mezcla aditiva, asi el borde suavizado se funde con la caja de texto.
 
-El cuerpo y la altura de linea los decide el perfil Vita, igual que hace el compilador de
+El cuerpo y la altura de linea los decide el perfil PSP, igual que hace el compilador de
 guiones con su caja de texto: medir con un cuerpo y dibujar con otro parte las lineas donde no toca.
 
 Formato FNT1 (little-endian) - ABI compartido:
@@ -19,6 +19,9 @@ de 8 bits, o sea como maximo 255):
   glifos: u16 cp, u8 estilo, u16 u, u16 v, u8 ancho, u8 alto, s8 xoff, s8 yoff, u8 avance (12 bytes)
   relleno a multiplo de 4, atlas del tamano declarado
 Lo lee engine/core/text.c (font_load).
+PS3 agrega la variante 2 (nombre, 30 px) al mismo atlas FNT2.
+PS4 y PS5 agregan la variante 2 (nombre, 45 px) con el cuerpo del original (gui.rpy:97,101).
+La tabla se ordena por (cp, variante); sus yoff compensan el ascenso del cuerpo principal (28 px en PS3, 42 en PS4).
 """
 import json
 import struct
@@ -75,10 +78,10 @@ def glyph_box(font, ch, italic):
     return (w + 3, h) if italic else (w, h)
 
 
-def sheet_needed(cps, font, width):
-    """Alto que ocupan los dos estilos empaquetados en una hoja de `width` pixeles."""
+def sheet_needed(cps, faces, width):
+    """Alto que ocupan las variantes empaquetadas en una hoja de `width` pixeles."""
     x = y = row_h = 0
-    for italic in (0, 1):
+    for _, font, italic in faces:
         for ch in cps:
             w, h = glyph_box(font, ch, bool(italic))
             if not w:
@@ -90,39 +93,54 @@ def sheet_needed(cps, font, width):
     return y + row_h
 
 
-def choose_sheet(cps, font):
-    """Ancho, alto y si hace falta FNT2 para el atlas del runtime Vita."""
+def choose_sheet(cps, faces):
+    """Ancho, alto y si hace falta FNT2. El atlas PSP actual cabe en 256x256/FNT1."""
     width = 256
-    needed = sheet_needed(cps, font, width)
+    needed = sheet_needed(cps, faces, width)
     if needed > 256:                      # FNT1 no puede pasar de la fila 255 (v es u8): hoja mas ancha
         width = 512
-        needed = sheet_needed(cps, font, width)
+        needed = sheet_needed(cps, faces, width)
     height = 256 if needed <= 256 else ((needed + 63) // 64) * 64
     return width, height, not (width == 256 and height == 256)
 
 
 def build():
     font = ImageFont.truetype(str(FONT_PATH), SIZE)
-    aw, ah, fnt2 = choose_sheet(codepoints(), font)
+    faces = [(0, font, False), (1, font, True)]
+    if PROFILE.name == "ps3":
+        # gui.rpy:101 (45 * 2/3).
+        faces.append((2, ImageFont.truetype(str(FONT_PATH), 30), False))
+    elif PROFILE.name in ("ps4", "ps5"):
+        # gui.rpy:101: nombre a cuerpo del original (PS5 rinde como PS4).
+        faces.append((2, ImageFont.truetype(str(FONT_PATH), 45), False))
+    cps = codepoints()
+    if PROFILE.name in ("ps3", "ps4", "ps5"):
+        # Flecha del indicador de salto (screens.rpy:1511-1513, "skip_triangle" con
+        # DejaVuSans porque la fuente del juego no la trae): el port HD la dibuja con
+        # su propia fuente (T-1081). Solo perfiles HD para no tocar PS1/PSP/Vita/PS2.
+        cps = sorted(set(cps) | {"▶"})
+    aw, ah, fnt2 = choose_sheet(cps, faces)
     atlas = np.zeros((ah, aw), np.uint8)
     glyphs = []
     x = y = row_h = 0
-    for italic in (0, 1):
-        for ch in codepoints():
-            levels, w, h, xoff, yoff, adv = render_glyph(font, ch, bool(italic))
+    ascent = -font.getbbox("Ág", anchor="ls")[1]
+    for variant, face, italic in faces:
+        # Cada variante conserva su linea base con el ascenso comun del atlas.
+        baseline = -face.getbbox("Ág", anchor="ls")[1] - ascent
+        for ch in cps:
+            levels, w, h, xoff, yoff, adv = render_glyph(face, ch, italic)
             if levels is None:
-                glyphs.append((ord(ch), italic, 0, 0, 0, 0, 0, 0, adv))
+                glyphs.append((ord(ch), variant, 0, 0, 0, 0, 0, 0, adv))
                 continue
             if x + w + 1 > aw:
                 x, y, row_h = 0, y + row_h + 1, 0
             if y + h > ah:
                 raise RuntimeError(f"el atlas de {aw}x{ah} no alcanza con el cuerpo {SIZE}")
             atlas[y:y + h, x:x + w] = levels
-            glyphs.append((ord(ch), italic, x, y, w, h, xoff, yoff, adv))
+            glyphs.append((ord(ch), variant, x, y, w, h, xoff, yoff + baseline, adv))
             x += w + 1
             row_h = max(row_h, h)
-    glyphs.sort(key=lambda g: g[0] * 2 + g[1])
-    ascent = -font.getbbox("Ág", anchor="ls")[1]
+    glyphs.sort(key=lambda g: (g[0], g[1]))
     if fnt2:
         blob = b"FNT2" + struct.pack("<BBHHH", LINE_HEIGHT, ascent, len(glyphs), aw, ah)
     else:

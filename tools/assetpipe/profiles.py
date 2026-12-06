@@ -27,8 +27,8 @@ PROFILES: dict[str, dict] = {
     },
     "ps2": {
         "name": "ps2",
-        "description": "PS2: imagenes en 640x448; audio >10 s en OGG Vorbis 44100 Hz estereo (q2), el resto WAV PCM 22050 Hz mono; sin video.",
-        "image_size": (640, 448),
+        "description": "PS2: imagenes en 640x360; audio >10 s en OGG Vorbis 44100 Hz estereo (q2), el resto WAV PCM 22050 Hz mono; sin video.",
+        "image_size": (640, 360),
         "audio_rate": 22050,
         "audio_channels": 1,
         "music_rate": 44100,
@@ -46,6 +46,30 @@ PROFILES: dict[str, dict] = {
         "music_rate": 44100,
         "music_channels": 2,
         "music_quality": 4,
+        "music_threshold": 10,
+        "skip_kinds": set(),
+    },
+    "ps3": {
+        "name": "ps3",
+        "description": "PS3: imagenes en 1280x720; audio >10 s en OGG Vorbis 44100 Hz estereo (q6), el resto WAV PCM 44100 Hz mono.",
+        "image_size": (1280, 720),
+        "audio_rate": 44100,
+        "audio_channels": 1,
+        "music_rate": 44100,
+        "music_channels": 2,
+        "music_quality": 6,
+        "music_threshold": 10,
+        "skip_kinds": set(),
+    },
+    "ps4": {
+        "name": "ps4",
+        "description": "PS4: imagenes en 1920x1080; audio >10 s en OGG Vorbis 44100 Hz estereo (q10), el resto WAV PCM 44100 Hz estereo.",
+        "image_size": (1920, 1080),
+        "audio_rate": 44100,
+        "audio_channels": 2,
+        "music_rate": 44100,
+        "music_channels": 2,
+        "music_quality": 10,
         "music_threshold": 10,
         "skip_kinds": set(),
     },
@@ -98,3 +122,11 @@ PROFILES: dict[str, dict] = {
         "skip_kinds": set(),
     },
 }
+
+# PS5 rinde a 1920x1080 como PS4 (la consola escala la salida): mismos valores, otro nombre.
+PROFILES["ps5"] = dict(
+    PROFILES["ps4"],
+    name="ps5",
+    description="PS5: imagenes en 1920x1080; audio >10 s en OGG Vorbis 44100 Hz estereo (q10), el resto WAV PCM 44100 Hz estereo.",
+    skip_kinds=set(),
+)

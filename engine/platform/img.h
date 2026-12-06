@@ -41,6 +41,8 @@ void img_draw_ex_rot(const Image *img, int layer, int screen_x, int screen_y, in
 /* PSP renderer: variante con alfa por sprite para respetar los keyframes de Ren'Py. */
 void img_draw_ex_alpha_rot(const Image *img, int layer, int screen_x, int screen_y, int flip, int zoom, int r, int g,
 			   int b, int angle, int alpha);
+/* SDL backends: alpha (0-255) of the glyphs drawn from now on, so dialogue text fades with its window. */
+void img_text_alpha(int alpha);
 
 /* Fondos que se recorren con Pan (mas grandes que la VRAM libre): la imagen completa se descomprime en RAM y a
  * VRAM, en (vram_x, vram_y), solo sube la ventana de BIG_WIN_W x BIG_WIN_H visible. */

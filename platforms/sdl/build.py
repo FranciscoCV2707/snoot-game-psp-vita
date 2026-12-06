@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,6 +48,62 @@ def presentation_flags(profile: str | None) -> list[str]:
         return []
     w, h = profile_view(profile)
     return ["-DSDL_TARGET_VIEW_X=0", "-DSDL_TARGET_VIEW_Y=0", f"-DSDL_TARGET_VIEW_W={w}", f"-DSDL_TARGET_VIEW_H={h}"]
+
+
+# Perfil HD de PC -> macro que elige su bloque en sdl_target.h. Los numeros viven solo en el header.
+PROFILE_TARGET_MACRO = {"ps3": "__PSL1GHT__", "ps4": "__ORBIS__", "ps5": "__PROSPERO__"}
+
+
+def profile_cache_flags(profile: str | None) -> list[str]:
+    """Los limites de cache del eboot para PC con perfil HD (T-1021).
+
+    Sin perfil el PC no cambia (512 entradas, sin cota de bytes, como en main). Con ps3/ps4/ps5 se define lo
+    mismo que la consola: RES_CACHE/RES_BYTES/RES_SOFT_BYTES salen del bloque `__PSL1GHT__`/`__ORBIS__`/
+    `__PROSPERO__` de `sdl_target.h` (que los guarda con #ifndef, asi el -D de aqui gana). Asi el laboratorio
+    reproduce la memoria de la consola en vez de medir con 750 MiB libres.
+    """
+    if profile not in PROFILE_TARGET_MACRO:
+        return []
+    text = (Path(__file__).resolve().parent / "sdl_target.h").read_text(encoding="utf-8")
+    macro = PROFILE_TARGET_MACRO[profile]
+    branch = re.compile(rf"^[ \t]*#[ \t]*elif\s+defined\s*\(\s*{re.escape(macro)}\s*\)", re.MULTILINE)
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if branch.match(line)), None)
+    if start is None:
+        raise SystemExit(f"bloque {macro} no encontrado en sdl_target.h")
+    expected = {
+        "ps3": ("SDL_TARGET_RES_CACHE", "SDL_TARGET_RES_BYTES", "SDL_TARGET_RES_SOFT_BYTES"),
+        "ps4": ("SDL_TARGET_RES_CACHE", "SDL_TARGET_RES_BYTES"),
+        "ps5": ("SDL_TARGET_RES_CACHE", "SDL_TARGET_RES_BYTES"),
+    }[profile]
+    define = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(SDL_TARGET_RES_CACHE|SDL_TARGET_RES_BYTES|SDL_TARGET_RES_SOFT_BYTES)"
+                        r"[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+    block_lines = []
+    depth = 0
+    directive = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b")
+    for line in lines[start + 1:]:
+        match = directive.match(line)
+        if match:
+            kind = match.group(1)
+            if kind in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif kind == "endif":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                break
+        block_lines.append(line)
+    found = {}
+    for name, raw in define.findall("\n".join(block_lines)):
+        value = re.sub(r"/\*.*?\*/|//.*$", "", raw).strip()
+        if not value:
+            raise SystemExit(f"{name} sin valor en el bloque {macro} de sdl_target.h")
+        found[name] = "".join(value.split())
+    missing = [name for name in expected if name not in found]
+    if missing:
+        raise SystemExit(f"faltan limites de cache en el bloque {macro} de sdl_target.h: {', '.join(missing)}")
+    return [f"-D{name}={found[name]}" for name in expected]
 
 
 def flags_changed(out_dir: Path, flags: list[str]) -> bool:
@@ -94,23 +151,40 @@ def build(trace: bool = False, profile: str | None = None, defines=()) -> Path:
     sources = []
     for folder in ("engine/core", "engine/app", "engine/modules", "games/snoot", "platforms/sdl"):
         sources.extend(sorted((ROOT / folder).glob("*.c")))
+    # Los menus HD viven en games/snoot/hd/ y solo entran en los builds HD (T-973): el PC sin perfil compila
+    # lo mismo que main, sin ese codigo.
+    hd = profile in ("ps3", "ps4", "ps5")
+    if hd:
+        sources.extend(sorted((ROOT / "games/snoot/hd").glob("*.c")))
     command = [str(MSYS / "gcc.exe"), "-std=c99", "-Wall", "-Wextra", "-Wno-unused-parameter", "-pedantic", "-O2"]
     command.extend(f"-I{ROOT / path}" for path in (
         "engine/core", "engine/platform", "engine/app", "engine/modules", "games/snoot",
         "platforms/sdl", "build/pc/generated",
     ))
+    if hd:
+        command.append(f"-I{ROOT / 'games/snoot/hd'}")
     if trace:
         command.append("-DVN_TRACE")
     command.extend(view_flags(profile))
     command.extend(presentation_flags(profile))
+    command.extend(profile_cache_flags(profile))
     if profile == "psp":
         command.extend(["-DVN_PSP_NATIVE_MENU", "-DVN_NATIVE_AUDIO"])
     elif profile == "vita":
         command.extend(["-DVN_VITA_NATIVE_MENU", "-DVN_NATIVE_AUDIO"])
+    elif profile == "ps3":
+        # Los mismos flags que el eboot (platforms/ps3/Makefile:34-40). El PCM stereo no va aqui: en PS3 lo pone
+        # SDL_TARGET_HD_PORT (sdl_target.h:423), que en PC sale solo de SDL_TARGET_VIEW_W >= 1280.
+        command.extend(["-DVN_VITA_NATIVE_MENU", "-DVN_NATIVE_AUDIO", "-DVN_FONT_VARIANTS"])
+    elif profile in ("ps4", "ps5"):
+        # Mismos flags que el eboot/ELF de la consola (platforms/ps4|ps5/Makefile): menu nativo
+        # con variantes de fuente y audio nativo; el ctl prueba asi lo que corre en la consola.
+        command.extend(["-DVN_VITA_NATIVE_MENU", "-DVN_FONT_VARIANTS",
+                        "-DVN_NATIVE_AUDIO", "-DSDL_TARGET_PCM_STEREO=1"])
     command.extend(f"-D{d}" for d in defines)
     command.extend(str(source) for source in sources)
     command.extend(flags)
-    if profile in ("psp", "vita"):
+    if profile in ("psp", "vita", "ps3", "ps4", "ps5"):
         command.extend(["-lvorbisfile", "-lvorbis", "-logg"])
         for library in ("libvorbisfile-3.dll", "libvorbis-0.dll", "libogg-0.dll"):
             shutil.copy2(MSYS / library, out / library)

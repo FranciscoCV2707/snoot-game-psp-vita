@@ -150,11 +150,37 @@ void scene_look(const Vm *vm, const VmSprite *s, int t, SpriteLook *out)
 				out->angle = lerp(out->angle, rotated ? (int16_t)rd16(k1 + 9) : 0, u);
 			}
 		}
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || (defined(SCREEN_W) && SCREEN_W >= 1280)
+		/* Ren'Py `xzoom -1.0` (byte 9 de la clave, en 1/64): espeja el sprite. El motor lo ignoraba y el
+		 * blur de Fang (x10:376) salia sin voltear; con giro (bit 7) esos bytes son el angulo y se salta. */
+		int xmirror = 0;
+
+		if (!rotated) {
+			int xz = (int8_t)k0[9];
+
+			if (i < n - 1) {
+				const uint8_t *kx = k0 + 15;
+				int t0 = rd16(k0);
+				int t1 = rd16(kx);
+
+				if (t1 > t0 && t > t0) {
+					int u = ease(kx[7], (t - t0) * 256 / (t1 - t0));
+
+					xz = lerp(xz, (int8_t)kx[9], u);
+				}
+			}
+			xmirror = xz < 0;
+		}
+#endif
 		for (i = 0; i < events; i++, ev += 7)
 			if (!(ev[4] & 2) && rd16(ev) <= t) {
 				out->image = rd16(ev + 2);
 				out->flip = ev[4] & 1;
 			}
+#if defined(__PSL1GHT__) || defined(__ORBIS__) || (defined(SCREEN_W) && SCREEN_W >= 1280)
+		if (xmirror)
+			out->flip ^= 1;
+#endif
 	}
 }
 

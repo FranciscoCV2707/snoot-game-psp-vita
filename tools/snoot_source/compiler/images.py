@@ -149,7 +149,7 @@ def defined_images():
                     if isinstance(nm, str):
                         table[name_key(nm.split())] = recipe_of(stmt.args[1])
     # `iris` is positioned over the reference viewport by ATL. Keep its original
-    # scale and placement, then bake only the 1920x1080 viewport so Vita never has
+    # scale and placement, then bake only the 1920x1080 viewport so PSP never has
     # to tile this oversized, translucent focus mask.
     if ("iris",) in table:
         table[("iris",)] = {"op": "viewport", "src": table[("iris",)], "size": [1920, 1080],
@@ -213,7 +213,7 @@ class ImageTable:
         cache = self.__dict__.setdefault("_movies", {})
         if key in cache:
             return cache[key]
-        from tools.snoot_source.compiler.video import select_patches
+        from tools.snoot_source.compiler.video import SIZE, select_patches
         path = self.recipes[key]["kwargs"].get("play")
         picks = select_patches(GAME / path)
         base_key = key + ("~base",)
@@ -223,7 +223,8 @@ class ImageTable:
             fkey = key + (f"~p{n}",)
             layers = []
             if rect:
-                x0, y0, x1, y1 = (v * 4 for v in rect)
+                # rect viene a la resolucion del perfil (video.SIZE); los cuadros del video, a 1920x1080
+                x0, y0, x1, y1 = (v * 1920 // SIZE[0] for v in rect)
                 layers = [{"pos": (x0, y0), "src": {"op": "videoframe", "path": path, "index": index,
                                                   "crop": [x0, y0, x1 - x0, y1 - y0]}}]
             self.recipes[fkey] = {"op": "composite", "size": (1920, 1080), "layers": layers}
